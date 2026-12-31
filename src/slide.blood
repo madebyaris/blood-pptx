@@ -17,11 +17,21 @@ priv fn slide_doc(prs: Presentation, index: u64) -> XmlDoc fails { PptxError } {
     if index >= prs.slides.len() {
         fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
     }
-    prs.slides[index].doc.clone()
+    match prs.slides[index].doc.clone() {
+        .Some(doc) => doc,
+        .None => {
+            // Lazy parse: inflate + parse this slide only on first access.
+            let uri = prs.slides[index].uri.clone()
+            match opc_get(prs.archive, uri.clone())? {
+                .Some(bytes) => XmlDoc.parse_part(bytes.view_of(), uri.clone())?,
+                .None => fail PptxError.MissingPart { uri: uri.clone() },
+            }
+        }
+    }
 }
 
-priv fn commit_slide(mut prs: Presentation, index: u64, doc: XmlDoc) {
-    prs.slides[index].doc = doc.clone()
+priv fn commit_slide(mut prs: Presentation, index: u64, move doc: XmlDoc) {
+    prs.slides[index].doc = .Some(doc)
     prs.slides[index].dirty = true
 }
 
@@ -212,9 +222,9 @@ priv fn do_edit(slide: Slide, mut prs: Presentation, sid: u32, edit: ShapeEdit, 
     if find_shape_elem(tree.clone(), sid).is_none() {
         return false
     }
-    match edit_shape_in_elem(tree.clone(), sid, edit, tf.clone(), fill, line, rect.clone()) {
+    match edit_shape_in_elem(tree, sid, edit, tf.clone(), fill, line, rect.clone()) {
         .Some(new_tree) => {
-            commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), new_tree))
+            commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, new_tree))
             true
         }
         .None => false
@@ -249,7 +259,7 @@ pub fn Slide.add_textbox(slide: Slide, mut prs: Presentation, rect: Rect) -> u64
     let tree = slide_sp_tree(doc.clone())
     let sid = next_shape_id(tree.clone())
     let shape = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect.clone(), Fill.None, LineStyle {}, empty_text_frame())
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
@@ -258,7 +268,7 @@ pub fn Slide.add_autoshape(slide: Slide, mut prs: Presentation, preset: PresetGe
     let tree = slide_sp_tree(doc.clone())
     let sid = next_shape_id(tree.clone())
     let shape = build_autoshape(sid, default_shape_name("Shape", sid), preset.clone(), rect.clone(), Fill.Inherited, LineStyle {}, empty_text_frame())
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
@@ -267,7 +277,7 @@ pub fn Slide.add_connector(slide: Slide, mut prs: Presentation, kind: ConnectorK
     let tree = slide_sp_tree(doc.clone())
     let sid = next_shape_id(tree.clone())
     let shape = build_connector_shape(sid, default_shape_name("Connector", sid), kind.clone(), rect.clone(), LineStyle { color: .Some(RgbColor { r: 0, g: 0, b: 0 }), width: Emu { raw: 12_700 }, dashed: false })
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
@@ -287,7 +297,7 @@ pub fn Slide.add_picture(slide: Slide, mut prs: Presentation, img: [u8], rect_in
             .None => {}
         }
     }
-    let (media_uri, _mime) = embed_image(mut prs.archive, img)?
+    let (media_uri, _mime) = embed_image_prs(mut prs, img)?
     let rels = opc_load_rels(prs.archive, uri.clone())?
     let rid = rels_add(mut rels, REL_IMAGE, relative_target(uri.clone(), media_uri.clone()))
     opc_save_rels(mut prs.archive, uri.clone(), rels.view_of())?
@@ -295,7 +305,7 @@ pub fn Slide.add_picture(slide: Slide, mut prs: Presentation, img: [u8], rect_in
     let tree = slide_sp_tree(doc.clone())
     let sid = next_shape_id(tree.clone())
     let shape = build_picture_shape(sid, "Picture $sid", rect.clone(), rid.clone(), .None)
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
@@ -308,21 +318,22 @@ pub fn Slide.add_table(slide: Slide, mut prs: Presentation, rows: u64, cols: u64
     let sid = next_shape_id(tree.clone())
     let tbl = empty_table(rows, cols, rect.clone())
     let shape = build_graphic_frame(sid, "Table $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/table", build_table(tbl))
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
 pub fn Slide.add_chart(slide: Slide, mut prs: Presentation, kind: ChartKind, data: CategoryChartData, rect: Rect) -> u64 fails { PptxError } {
     let uri = slide_uri(prs, slide.index)?
-    let n = max_part_number(prs.archive, "ppt/charts/chart", ".xml") + 1u64
+    let n = prs.next_chart_num
+    prs.next_chart_num += 1u64
     let chart_uri = "ppt/charts/chart$n.xml"
     let emb_uri = "ppt/embeddings/Microsoft_Excel_Worksheet$n.xlsx"
     let chart = Chart { kind: kind.clone(), title: .None, data: data.clone(), workbook_uri: .Some(emb_uri.clone()) }
     opc_put(mut prs.archive, chart_uri.clone(), chart.to_doc().to_bytes().view_of(), zip.Method.Deflated)?
-    opc_ensure_override(mut prs.archive, chart_uri.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")?
+    prs.prs_ensure_override(chart_uri.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml".clone())?
     let xlsx = build_embedded_xlsx(data.clone())
     opc_put(mut prs.archive, emb_uri.clone(), xlsx.view_of(), zip.Method.Deflated)?
-    opc_ensure_override(mut prs.archive, emb_uri.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")?
+    prs.prs_ensure_override(emb_uri.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml".clone())?
     let crels: Vec<Rel> = Vec.new<Rel>()
     let _crid = rels_add(mut crels, REL_PACKAGE, relative_target(chart_uri.clone(), emb_uri.clone()))
     opc_save_rels(mut prs.archive, chart_uri.clone(), crels.view_of())?
@@ -336,7 +347,7 @@ pub fn Slide.add_chart(slide: Slide, mut prs: Presentation, kind: ChartKind, dat
     let tree = slide_sp_tree(doc.clone())
     let sid = next_shape_id(tree.clone())
     let shape = build_graphic_frame(sid, "Chart $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/chart", chart_elem)
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
     sid.to_u64()
 }
 
@@ -601,10 +612,10 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
         .None => {
             if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
-                opc_ensure_override(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
-                let prels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
+                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml".clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml".clone())?
+                let prels = prs.pres_rels_load()?
                 let mrid = rels_add(mut prels, REL_NOTES_MASTER, relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
-                opc_save_rels(mut prs.archive, prs.pres_uri.clone(), prels.view_of())?
+                prs.pres_rels_save(prels.clone())?
                 if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
                     let lst = XmlElem.new("p:notesMasterIdLst")
                     let mid = XmlElem.new("p:notesMasterId")
@@ -614,13 +625,14 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
                     prs.pres_dirty = true
                 }
             }
-            let n = max_part_number(prs.archive, "ppt/notesSlides/notesSlide", ".xml") + 1u64
+            let n = prs.next_notes_num
+            prs.next_notes_num += 1u64
             let n_uri = "ppt/notesSlides/notesSlide$n.xml"
             let doc = XmlDoc.parse_part(std.bytes.of_str(tpl_notes_slide()).view_of(), n_uri.clone())?
             let new_root = replace_notes_text_in(doc.root.clone(), text.clone())
             let new_doc = XmlDoc { root: new_root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
             opc_put(mut prs.archive, n_uri.clone(), new_doc.to_bytes().view_of(), zip.Method.Deflated)?
-            opc_ensure_override(mut prs.archive, n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")?
+            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml".clone())?
             let nrels: Vec<Rel> = Vec.new<Rel>()
             let _r1 = rels_add(mut nrels, REL_NOTES_MASTER, relative_target(n_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
             let _r2 = rels_add(mut nrels, REL_SLIDE, relative_target(n_uri.clone(), uri.clone()))
@@ -666,5 +678,5 @@ pub fn Slide.set_shape_table(slide: Slide, mut prs: Presentation, shape_id: u32,
     if find_shape_elem(tree.clone(), shape_id).is_none() {
         fail PptxError.InvalidArgument { message: "shape $shape_id not found" }
     }
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), set_table_in_elem(tree.clone(), shape_id, table.clone())))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, set_table_in_elem(tree, shape_id, table.clone())))
 }
