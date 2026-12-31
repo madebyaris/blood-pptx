@@ -1,0 +1,414 @@
+namespace blood_pptx.preview
+
+pub struct FlatShape {
+    pub shape: blood_pptx.Shape
+    pub rect: blood_pptx.Rect
+}
+
+pub fn emu_f(e: blood_pptx.Emu) -> f64 {
+    e.raw.to_f64()
+}
+
+pub fn rect_from_f(left: f64, top: f64, width: f64, height: f64, rot: f64) -> blood_pptx.Rect {
+    blood_pptx.Rect {
+        left: blood_pptx.Emu { raw: left.to_i64() },
+        top: blood_pptx.Emu { raw: top.to_i64() },
+        width: blood_pptx.Emu { raw: width.to_i64() },
+        height: blood_pptx.Emu { raw: height.to_i64() },
+        rotation_deg: rot
+    }
+}
+
+pub fn flatten_shape(shape: blood_pptx.Shape, base_x: f64, base_y: f64, ref_x: f64, ref_y: f64, sx: f64, sy: f64, mut out: Vec<FlatShape>) {
+    match shape {
+        .Group { rect, child_offset, child_extent, children, .. } => {
+            let g_left = base_x + (emu_f(rect.left) - ref_x) * sx
+            let g_top = base_y + (emu_f(rect.top) - ref_y) * sy
+            let g_w = emu_f(rect.width) * sx
+            let g_h = emu_f(rect.height) * sy
+            let csx = if emu_f(child_extent.0) != 0.0 { g_w / emu_f(child_extent.0) } else { sx }
+            let csy = if emu_f(child_extent.1) != 0.0 { g_h / emu_f(child_extent.1) } else { sy }
+            for c in children {
+                flatten_shape(c.clone(), g_left, g_top, emu_f(child_offset.0), emu_f(child_offset.1), csx, csy, mut out)
+            }
+        }
+        .AutoShape { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .TextBox { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .Picture { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .Table { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .Chart { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .Connector { rect, .. } => {
+            out.push(FlatShape { shape: shape.clone(), rect: map_rect(rect.clone(), base_x, base_y, ref_x, ref_y, sx, sy) })
+        }
+        .Unknown { .. } => {}
+    }
+}
+
+pub fn map_rect(rect: blood_pptx.Rect, base_x: f64, base_y: f64, ref_x: f64, ref_y: f64, sx: f64, sy: f64) -> blood_pptx.Rect {
+    rect_from_f(
+        base_x + (emu_f(rect.left) - ref_x) * sx,
+        base_y + (emu_f(rect.top) - ref_y) * sy,
+        emu_f(rect.width) * sx,
+        emu_f(rect.height) * sy,
+        rect.rotation_deg
+    )
+}
+
+pub fn px_rect(rect: blood_pptx.Rect, ctx: LayoutCtx) -> PxRect {
+    PxRect {
+        x: emu_f(rect.left) * ctx.sx,
+        y: emu_f(rect.top) * ctx.sy,
+        w: emu_f(rect.width) * ctx.sx,
+        h: emu_f(rect.height) * ctx.sy
+    }
+}
+
+priv fn hex_of(c: blood_pptx.RgbColor) -> str {
+    blood_pptx.RgbColor.to_hex(c)
+}
+
+priv fn fill_attrs(fill: blood_pptx.Fill, is_textbox: bool) -> str {
+    match fill {
+        .Solid { color, alpha } => {
+            let a = alpha.to_f64() / 255.0
+            if alpha == 255u8 {
+                " fill=\"#${hex_of(color.clone())}\""
+            } else {
+                " fill=\"#${hex_of(color.clone())}\" fill-opacity=\"${blood_pptx.fmt_f64(a)}\""
+            }
+        }
+        .None => " fill=\"none\"",
+        .RawPreserved => " fill=\"none\"",
+        .Inherited => {
+            if is_textbox { " fill=\"none\"" } else { " fill=\"#4F81BD\"" }
+        }
+    }
+}
+
+priv fn stroke_attrs(line: blood_pptx.LineStyle, ctx: LayoutCtx) -> str {
+    match line.color {
+        .Some(c) => {
+            let w = if line.width.raw > 0 { emu_f(line.width) * ctx.sx } else { 1.0 }
+            " stroke=\"#${hex_of(c.clone())}\" stroke-width=\"${blood_pptx.fmt_f64(w)}\""
+        }
+        .None => ""
+    }
+}
+
+priv fn shape_open(mut out: std.bytes.Bytes, rect: PxRect, rot: f64) {
+    if rot != 0.0 {
+        let cx = rect.x + rect.w / 2.0
+        let cy = rect.y + rect.h / 2.0
+        out.push_str("<g transform=\"rotate(${blood_pptx.fmt_f64(rot)} ${blood_pptx.fmt_f64(cx)} ${blood_pptx.fmt_f64(cy)})\">")
+    }
+}
+
+priv fn shape_close(mut out: std.bytes.Bytes, rot: f64) {
+    if rot != 0.0 {
+        out.push_str("</g>")
+    }
+}
+
+pub fn append_shape_svg(mut out: std.bytes.Bytes, flat: FlatShape, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
+    let rect = px_rect(flat.rect.clone(), ctx)
+    let rot = flat.rect.rotation_deg
+    shape_open(mut out, rect.clone(), rot)
+    match flat.shape.clone() {
+        .AutoShape { preset, fill, line, text, .. } => {
+            append_autoshape(mut out, preset.clone(), rect.clone(), fill.clone(), line.clone(), ctx)
+            if !text.text().is_empty() {
+                append_text_svg(mut out, text.clone(), rect.clone(), ctx, regular, bold, semantic)?
+            }
+        }
+        .TextBox { fill, line, text, .. } => {
+            if fill != blood_pptx.Fill.None && fill != blood_pptx.Fill.Inherited {
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\"${fill_attrs(fill.clone(), true)}${stroke_attrs(line.clone(), ctx)}/>")
+            } else if line.color.is_some() {
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" fill=\"none\"${stroke_attrs(line.clone(), ctx)}/>")
+            }
+            if !text.text().is_empty() {
+                append_text_svg(mut out, text.clone(), rect.clone(), ctx, regular, bold, semantic)?
+            }
+        }
+        .Connector { line, flip_h, flip_v, .. } => {
+            append_connector(mut out, rect.clone(), line.clone(), flip_h, flip_v, ctx)
+        }
+        .Table { table, .. } => {
+            append_table_svg(mut out, table.clone(), rect.clone(), ctx, regular, bold, semantic)?
+        }
+        .Chart { chart, .. } => {
+            match chart {
+                .Some(c) => append_chart_svg(mut out, c.clone(), rect.clone(), ctx, regular, bold, semantic)?,
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    shape_close(mut out, rot)
+}
+
+priv fn append_autoshape(mut out: std.bytes.Bytes, preset: blood_pptx.PresetGeometry, rect: PxRect, fill: blood_pptx.Fill, line: blood_pptx.LineStyle, ctx: LayoutCtx) {
+    let fa = fill_attrs(fill.clone(), false)
+    let sa = stroke_attrs(line.clone(), ctx)
+    match preset {
+        .RoundRect => {
+            let rx = if rect.w < rect.h { rect.w * 0.12 } else { rect.h * 0.12 }
+            out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" rx=\"${blood_pptx.fmt_f64(rx)}\"$fa$sa/>")
+        }
+        .Ellipse => {
+            out.push_str("<ellipse cx=\"${blood_pptx.fmt_f64(rect.x + rect.w / 2.0)}\" cy=\"${blood_pptx.fmt_f64(rect.y + rect.h / 2.0)}\" rx=\"${blood_pptx.fmt_f64(rect.w / 2.0)}\" ry=\"${blood_pptx.fmt_f64(rect.h / 2.0)}\"$fa$sa/>")
+        }
+        .Triangle => {
+            out.push_str("<polygon points=\"${blood_pptx.fmt_f64(rect.x + rect.w / 2.0)},${blood_pptx.fmt_f64(rect.y)} ${blood_pptx.fmt_f64(rect.x + rect.w)},${blood_pptx.fmt_f64(rect.y + rect.h)} ${blood_pptx.fmt_f64(rect.x)},${blood_pptx.fmt_f64(rect.y + rect.h)}\"$fa$sa/>")
+        }
+        .Diamond => {
+            out.push_str("<polygon points=\"${blood_pptx.fmt_f64(rect.x + rect.w / 2.0)},${blood_pptx.fmt_f64(rect.y)} ${blood_pptx.fmt_f64(rect.x + rect.w)},${blood_pptx.fmt_f64(rect.y + rect.h / 2.0)} ${blood_pptx.fmt_f64(rect.x + rect.w / 2.0)},${blood_pptx.fmt_f64(rect.y + rect.h)} ${blood_pptx.fmt_f64(rect.x)},${blood_pptx.fmt_f64(rect.y + rect.h / 2.0)}\"$fa$sa/>")
+        }
+        .RightArrow => {
+            let x = rect.x
+            let y = rect.y
+            let w = rect.w
+            let h = rect.h
+            out.push_str("<polygon points=\"${blood_pptx.fmt_f64(x)},${blood_pptx.fmt_f64(y + h * 0.25)} ${blood_pptx.fmt_f64(x + w * 0.6)},${blood_pptx.fmt_f64(y + h * 0.25)} ${blood_pptx.fmt_f64(x + w * 0.6)},${blood_pptx.fmt_f64(y)} ${blood_pptx.fmt_f64(x + w)},${blood_pptx.fmt_f64(y + h * 0.5)} ${blood_pptx.fmt_f64(x + w * 0.6)},${blood_pptx.fmt_f64(y + h)} ${blood_pptx.fmt_f64(x + w * 0.6)},${blood_pptx.fmt_f64(y + h * 0.75)} ${blood_pptx.fmt_f64(x)},${blood_pptx.fmt_f64(y + h * 0.75)}\"$fa$sa/>")
+        }
+        .LeftArrow => {
+            let x = rect.x
+            let y = rect.y
+            let w = rect.w
+            let h = rect.h
+            out.push_str("<polygon points=\"${blood_pptx.fmt_f64(x + w)},${blood_pptx.fmt_f64(y + h * 0.25)} ${blood_pptx.fmt_f64(x + w * 0.4)},${blood_pptx.fmt_f64(y + h * 0.25)} ${blood_pptx.fmt_f64(x + w * 0.4)},${blood_pptx.fmt_f64(y)} ${blood_pptx.fmt_f64(x)},${blood_pptx.fmt_f64(y + h * 0.5)} ${blood_pptx.fmt_f64(x + w * 0.4)},${blood_pptx.fmt_f64(y + h)} ${blood_pptx.fmt_f64(x + w * 0.4)},${blood_pptx.fmt_f64(y + h * 0.75)} ${blood_pptx.fmt_f64(x + w)},${blood_pptx.fmt_f64(y + h * 0.75)}\"$fa$sa/>")
+        }
+        .Line => {
+            append_connector(mut out, rect.clone(), line.clone(), false, false, ctx)
+        }
+        _ => {
+            out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\"$fa$sa/>")
+        }
+    }
+}
+
+priv fn append_connector(mut out: std.bytes.Bytes, rect: PxRect, line: blood_pptx.LineStyle, flip_h: bool, flip_v: bool, ctx: LayoutCtx) {
+    let x1v = if flip_h { rect.x + rect.w } else { rect.x }
+    let y1v = if flip_v { rect.y + rect.h } else { rect.y }
+    let x2 = if flip_h { rect.x } else { rect.x + rect.w }
+    let y2 = if flip_v { rect.y } else { rect.y + rect.h }
+    let sa = match line.color {
+        .Some(c) => "#${hex_of(c.clone())}",
+        .None => "#000000"
+    }
+    let w = if line.width.raw > 0 { emu_f(line.width) * ctx.sx } else { 1.0 }
+    if line.dashed {
+        let segs: u64 = 12u64
+        let i: u64 = 0u64
+        while i < segs {
+            if i % 2u64 == 0u64 {
+                let t0 = i.to_f64() / segs.to_f64()
+                let t1 = (i.to_f64() + 1.0) / segs.to_f64()
+                out.push_str("<line x1=\"${blood_pptx.fmt_f64(x1v + (x2 - x1v) * t0)}\" y1=\"${blood_pptx.fmt_f64(y1v + (y2 - y1v) * t0)}\" x2=\"${blood_pptx.fmt_f64(x1v + (x2 - x1v) * t1)}\" y2=\"${blood_pptx.fmt_f64(y1v + (y2 - y1v) * t1)}\" stroke=\"$sa\" stroke-width=\"${blood_pptx.fmt_f64(w)}\"/>")
+            }
+            i += 1u64
+        }
+    } else {
+        out.push_str("<line x1=\"${blood_pptx.fmt_f64(x1v)}\" y1=\"${blood_pptx.fmt_f64(y1v)}\" x2=\"${blood_pptx.fmt_f64(x2)}\" y2=\"${blood_pptx.fmt_f64(y2)}\" stroke=\"$sa\" stroke-width=\"${blood_pptx.fmt_f64(w)}\"/>")
+    }
+}
+
+priv fn append_table_svg(mut out: std.bytes.Bytes, table: blood_pptx.Table, rect: PxRect, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
+    let total_cw: f64 = 0.0
+    for w in table.col_widths {
+        total_cw += emu_f(w)
+    }
+    let total_rh: f64 = 0.0
+    for r in table.rows {
+        total_rh += emu_f(r.height)
+    }
+    if total_cw <= 0.0 || total_rh <= 0.0 {
+        return
+    }
+    out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" fill=\"#FFFFFF\"/>")
+    let cy: f64 = rect.y
+    let ri: u64 = 0u64
+    while ri < table.rows.len() {
+        let row = table.rows[ri].clone()
+        let rh = emu_f(row.height) / total_rh * rect.h
+        let cx: f64 = rect.x
+        let ci: u64 = 0u64
+        while ci < row.cells.len() {
+            let cell = row.cells[ci].clone()
+            let col_w_emu = if ci < table.col_widths.len() { emu_f(table.col_widths[ci]) } else { 0.0 }
+            let cw = col_w_emu / total_cw * rect.w
+            let span_w = cw * cell.col_span.to_f64()
+            let span_h = rh * cell.row_span.to_f64()
+            if !cell.h_merge && !cell.v_merge {
+                let fa = fill_attrs(cell.fill.clone(), true)
+                let fill_part = if cell.fill == blood_pptx.Fill.Inherited || cell.fill == blood_pptx.Fill.None { " fill=\"none\"" } else { fa.clone() }
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(cx)}\" y=\"${blood_pptx.fmt_f64(cy)}\" width=\"${blood_pptx.fmt_f64(span_w)}\" height=\"${blood_pptx.fmt_f64(span_h)}\"$fill_part stroke=\"#BFBFBF\" stroke-width=\"1\"/>")
+                if !cell.text.text().is_empty() {
+                    append_text_svg(mut out, cell.text.clone(), PxRect { x: cx, y: cy, w: span_w, h: span_h }, ctx, regular, bold, semantic)?
+                }
+            }
+            cx += cw
+            ci += 1u64
+        }
+        cy += rh
+        ri += 1u64
+    }
+}
+
+priv fn chart_palette(i: u64) -> blood_pptx.RgbColor {
+    match i % 6u64 {
+        0u64 => blood_pptx.RgbColor { r: 0x4F, g: 0x81, b: 0xBD },
+        1u64 => blood_pptx.RgbColor { r: 0xC0, g: 0x50, b: 0x4D },
+        2u64 => blood_pptx.RgbColor { r: 0x9B, g: 0xBB, b: 0x59 },
+        3u64 => blood_pptx.RgbColor { r: 0x80, g: 0x64, b: 0xA2 },
+        4u64 => blood_pptx.RgbColor { r: 0x4B, g: 0xAC, b: 0xC6 },
+        _ => blood_pptx.RgbColor { r: 0xF7, g: 0x96, b: 0x46 }
+    }
+}
+
+priv fn append_chart_svg(mut out: std.bytes.Bytes, chart: blood_pptx.Chart, rect: PxRect, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
+    out.push_str("<rect x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" fill=\"#FFFFFF\" stroke=\"#D9D9D9\"/>")
+    let data = chart.data.clone()
+    if data.series.is_empty() || data.categories.is_empty() {
+        return
+    }
+    let px0 = rect.x + rect.w * 0.08
+    let py0 = rect.y + rect.h * 0.08
+    let pw = rect.w * 0.86
+    let ph = rect.h * 0.74
+    let base_y = py0 + ph
+    let label_size = if rect.h * 0.055 > 9.0 { rect.h * 0.055 } else { 9.0 }
+    if chart.kind == blood_pptx.ChartKind.Pie {
+        let cx = rect.x + rect.w / 2.0
+        let cy = rect.y + rect.h / 2.0
+        let radius = if pw < ph { pw / 2.0 } else { ph / 2.0 }
+        let series = data.series[0].clone()
+        let total: f64 = 0.0
+        for v in series.values {
+            total += v
+        }
+        if total <= 0.0 {
+            return
+        }
+        let start: f64 = -1.57079632679
+        let idx: u64 = 0u64
+        while idx < series.values.len() {
+            let frac = series.values[idx] / total
+            let end = start + frac * 6.28318530718
+            let steps: u64 = 20u64
+            let pts: str = "${blood_pptx.fmt_f64(cx)},${blood_pptx.fmt_f64(cy)}"
+            let s: u64 = 0u64
+            while s <= steps {
+                let a = start + (end - start) * s.to_f64() / steps.to_f64()
+                pts.push(" ${blood_pptx.fmt_f64(cx + radius * cos_approx(a))},${blood_pptx.fmt_f64(cy + radius * sin_approx(a))}")
+                s += 1u64
+            }
+            let hex = hex_of(chart_palette(idx))
+            out.push_str("<polygon points=\"$pts\" fill=\"#$hex\" stroke=\"#FFFFFF\"/>")
+            start = end
+            idx += 1u64
+        }
+        return
+    }
+    let max_v: f64 = 0.0
+    for s in data.series {
+        for v in s.values {
+            if v > max_v {
+                max_v = v
+            }
+        }
+    }
+    if max_v <= 0.0 {
+        max_v = 1.0
+    }
+    out.push_str("<line x1=\"${blood_pptx.fmt_f64(px0)}\" y1=\"${blood_pptx.fmt_f64(py0)}\" x2=\"${blood_pptx.fmt_f64(px0)}\" y2=\"${blood_pptx.fmt_f64(base_y)}\" stroke=\"#808080\"/>")
+    out.push_str("<line x1=\"${blood_pptx.fmt_f64(px0)}\" y1=\"${blood_pptx.fmt_f64(base_y)}\" x2=\"${blood_pptx.fmt_f64(px0 + pw)}\" y2=\"${blood_pptx.fmt_f64(base_y)}\" stroke=\"#808080\"/>")
+    let ncat = data.categories.len().to_f64()
+    let slot = pw / ncat
+    let ci: u64 = 0u64
+    while ci < data.categories.len() {
+        let cx = px0 + slot * (ci.to_f64() + 0.5)
+        append_label_svg(mut out, data.categories[ci].clone(), cx, base_y + label_size + 4.0, label_size, blood_pptx.RgbColor { r: 0x33, g: 0x33, b: 0x33 }, regular, semantic)?
+        ci += 1u64
+    }
+    if chart.kind == blood_pptx.ChartKind.Line {
+        let si: u64 = 0u64
+        while si < data.series.len() {
+            let series = data.series[si].clone()
+            let hex = hex_of(chart_palette(si))
+            let pts: str = ""
+            let i: u64 = 0u64
+            while i < series.values.len() && i < data.categories.len() {
+                let cx = px0 + slot * (i.to_f64() + 0.5)
+                let cyv = base_y - (series.values[i] / max_v) * ph
+                if i > 0u64 {
+                    pts.push(" ")
+                }
+                pts.push("${blood_pptx.fmt_f64(cx)},${blood_pptx.fmt_f64(cyv)}")
+                out.push_str("<circle cx=\"${blood_pptx.fmt_f64(cx)}\" cy=\"${blood_pptx.fmt_f64(cyv)}\" r=\"${blood_pptx.fmt_f64(label_size * 0.28)}\" fill=\"#$hex\"/>")
+                i += 1u64
+            }
+            out.push_str("<polyline points=\"$pts\" fill=\"none\" stroke=\"#$hex\" stroke-width=\"${blood_pptx.fmt_f64(label_size * 0.16)}\"/>")
+            si += 1u64
+        }
+        return
+    }
+    let horizontal = chart.kind == blood_pptx.ChartKind.BarClustered
+    let nser = data.series.len().to_f64()
+    if horizontal {
+        let si: u64 = 0u64
+        while si < data.series.len() {
+            let series = data.series[si].clone()
+            let hex = hex_of(chart_palette(si))
+            let bar_slot = slot / nser
+            let i: u64 = 0u64
+            while i < series.values.len() && i < data.categories.len() {
+                let y0 = py0 + (ph / ncat) * (i.to_f64() + 0.15) + bar_slot * 0.7 * si.to_f64()
+                let bw = (series.values[i] / max_v) * pw
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(px0)}\" y=\"${blood_pptx.fmt_f64(y0)}\" width=\"${blood_pptx.fmt_f64(bw)}\" height=\"${blood_pptx.fmt_f64(bar_slot * 0.7)}\" fill=\"#$hex\"/>")
+                i += 1u64
+            }
+            si += 1u64
+        }
+    } else {
+        let si: u64 = 0u64
+        while si < data.series.len() {
+            let series = data.series[si].clone()
+            let hex = hex_of(chart_palette(si))
+            let bar_slot = slot / nser
+            let i: u64 = 0u64
+            while i < series.values.len() && i < data.categories.len() {
+                let x0 = px0 + slot * i.to_f64() + slot * 0.18 + bar_slot * si.to_f64()
+                let bh = (series.values[i] / max_v) * ph
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(x0)}\" y=\"${blood_pptx.fmt_f64(base_y - bh)}\" width=\"${blood_pptx.fmt_f64(bar_slot * 0.64)}\" height=\"${blood_pptx.fmt_f64(bh)}\" fill=\"#$hex\"/>")
+                i += 1u64
+            }
+            si += 1u64
+        }
+    }
+}
+
+priv fn cos_approx(a: f64) -> f64 {
+    let turns = a / 6.28318530718
+    let frac = turns - (turns.to_i64()).to_f64()
+    let x = if frac > 0.5 { frac - 1.0 } else { frac }
+    let t = x * 6.28318530718
+    let t2 = t * t
+    let t4 = t2 * t2
+    let t6 = t4 * t2
+    1.0 - t2 / 2.0 + t4 / 24.0 - t6 / 720.0
+}
+
+priv fn sin_approx(a: f64) -> f64 {
+    cos_approx(a - 1.57079632679)
+}

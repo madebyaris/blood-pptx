@@ -1,0 +1,566 @@
+namespace blood_pptx.preview
+
+pub struct PxRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub struct LayoutCtx {
+    pub sx: f64
+    pub sy: f64
+}
+
+pub struct LineRun {
+    pub text: str
+    pub font: blood_pptx.FontStyle
+    pub x: f64
+    pub width: f64
+}
+
+pub struct LaidLine {
+    pub runs: Vec<LineRun>
+    pub baseline_y: f64
+    pub height: f64
+}
+
+priv fn face_for(font: blood_pptx.FontStyle, regular: text.font.Face, bold: text.font.Face) -> text.font.Face {
+    match font.bold {
+        .Some(true) => bold,
+        _ => regular
+    }
+}
+
+priv fn font_size_px(font: blood_pptx.FontStyle, ctx: LayoutCtx) -> f64 {
+    let pt = font.size_pt ?? 18.0
+    pt * 12700.0 * ctx.sx
+}
+
+priv fn run_color(font: blood_pptx.FontStyle) -> blood_pptx.RgbColor {
+    font.color ?? blood_pptx.RgbColor { r: 0, g: 0, b: 0 }
+}
+
+priv fn cp_list(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+priv fn str_from_cps(cps: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp in cps {
+        push_cp(mut out, cp)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 + cp / 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 + cp / 4096u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    } else {
+        out.push_byte((0xF0u32 + cp / 262144u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 4096u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    }
+}
+
+priv fn glyph_of(face: text.font.Face, cp: u32) -> text.font.GlyphId {
+    face.glyph_id(cp) ?? text.font.GlyphId.NOTDEF
+}
+
+priv fn measure_text(face: text.font.Face, s: str, size_px: f64) -> f64 {
+    let upem = text.font.Face.metrics(face).units_per_em.to_f64()
+    if upem <= 0.0 {
+        return 0.0
+    }
+    let scale = size_px / upem
+    let total: f64 = 0.0
+    let prev: Option<text.font.GlyphId> = .None
+    for cp in cp_list(s.clone()) {
+        let gid = glyph_of(face, cp)
+        match prev {
+            .Some(p) => total += face.kern_advance(p, gid).to_f64() * scale,
+            .None => {}
+        }
+        total += face.advance_width(gid).to_f64() * scale
+        prev = .Some(gid)
+    }
+    total
+}
+
+priv fn fit_prefix_len(face: text.font.Face, s: str, size_px: f64, max_w: f64) -> u64 {
+    let cps = cp_list(s.clone())
+    let n: u64 = 0u64
+    while n < cps.len() {
+        let cand = str_from_cps(cps.slice(0u64, n + 1u64).view_of())
+        if n > 0u64 && measure_text(face, cand.clone(), size_px) > max_w {
+            break
+        }
+        n += 1u64
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
+priv fn width_so_far(face: text.font.Face, s: str, count: u64, size_px: f64) -> f64 {
+    let cps = cp_list(s.clone())
+    let slice = cps.slice(0u64, count)
+    measure_text(face, str_from_cps(slice.view_of()), size_px)
+}
+
+@derive(Eq, Show)
+priv enum WordTok {
+    Word { text: str, font: blood_pptx.FontStyle }
+    Break
+}
+
+priv fn tokenize_paragraph(para: blood_pptx.Paragraph) -> Vec<WordTok> {
+    let toks: Vec<WordTok> = Vec.new<WordTok>()
+    for r in para.runs {
+        let word: str = ""
+        for c in r.text.chars() {
+            let u: u32 = c
+            if u == 10u32 {
+                if !word.is_empty() {
+                    toks.push(.Word { text: word.clone(), font: r.font.clone() })
+                    word = ""
+                }
+                toks.push(.Break)
+            } else if u == 32u32 {
+                word.push(" ")
+                toks.push(.Word { text: word.clone(), font: r.font.clone() })
+                word = ""
+            } else {
+                let b = std.bytes.Bytes.new()
+                push_cp(mut b, u)
+                word.push(std.text.from_utf8_lossy(b.view_of()))
+            }
+        }
+        if !word.is_empty() {
+            toks.push(.Word { text: word.clone(), font: r.font.clone() })
+        }
+    }
+    toks
+}
+
+priv fn roman(n: u64, upper: bool) -> str {
+    let table: [(u64, str); 13] = [
+        (1000u64, "m"), (900u64, "cm"), (500u64, "d"), (400u64, "cd"),
+        (100u64, "c"), (90u64, "xc"), (50u64, "l"), (40u64, "xl"),
+        (10u64, "x"), (9u64, "ix"), (5u64, "v"), (4u64, "iv"), (1u64, "i")
+    ]
+    let out: str = ""
+    let x = n
+    for (v, s) in table {
+        while x >= v {
+            out.push(s.clone())
+            x -= v
+        }
+    }
+    if upper {
+        std.text.ascii_upper_str(out)
+    } else {
+        out
+    }
+}
+
+priv fn bullet_text_for(para: blood_pptx.Paragraph, counter: u64) -> str {
+    match para.bullet {
+        .Char { ch } => "$ch ",
+        .AutoNum { scheme, start_at } => {
+            let n = if counter == 0u64 { start_at.to_u64() } else { counter }
+            match scheme.clone() {
+                "arabicParenR" => "$n) ",
+                "arabicPlain" => "$n ",
+                "romanLcPeriod" => "${roman(n, false)}. ",
+                "romanUcPeriod" => "${roman(n, true)}. ",
+                "romanLcParenR" => "${roman(n, false)}) ",
+                "romanUcParenR" => "${roman(n, true)}) ",
+                "alphaLcPeriod" => "${str_from_cps([(96u64 + n).to_u32()])}. ",
+                "alphaUcPeriod" => "${str_from_cps([(64u64 + n).to_u32()])}. ",
+                _ => "$n. "
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn para_default_font(para: blood_pptx.Paragraph) -> blood_pptx.FontStyle {
+    if para.runs.len() > 0u64 {
+        para.runs[0].font.clone()
+    } else {
+        blood_pptx.FontStyle {}
+    }
+}
+
+priv fn line_metrics_for(font: blood_pptx.FontStyle, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face) -> (f64, f64, f64) {
+    let face = face_for(font.clone(), regular, bold)
+    let size = font_size_px(font.clone(), ctx)
+    let m: Option<text.font.Face.LineMetrics> = try { .Some(text.font.Face.line_metrics(face, size.to_f32())?) } catch { _ => .None }
+    match m {
+        .Some(v) => (v.ascent.to_f64(), v.descent.to_f64(), v.line_height.to_f64()),
+        .None => (size * 0.9, -size * 0.1, size * 1.2)
+    }
+}
+
+priv fn trailing_space_width(face: text.font.Face, s: str, font: blood_pptx.FontStyle, ctx: LayoutCtx) -> f64 {
+    let size = font_size_px(font.clone(), ctx)
+    let n: u64 = 0u64
+    let bytes = std.bytes.of_str(s.clone())
+    let i = bytes.len()
+    while i > 0u64 && bytes[i - 1u64] == 32u8 {
+        n += 1u64
+        i -= 1u64
+    }
+    if n == 0u64 {
+        return 0.0
+    }
+    let gid_space = glyph_of(face, 32u32)
+    face.advance_width(gid_space).to_f64() * size / text.font.Face.metrics(face).units_per_em.to_f64() * n.to_f64()
+}
+
+priv struct WordBox {
+    text: str
+    font: blood_pptx.FontStyle
+    width: f64
+}
+
+priv fn flush_line(words: [WordBox], inner_x: f64, avail_w: f64, para: blood_pptx.Paragraph, is_last: bool, ended_by_break: bool, top_y: f64, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face, first_line: bool, bullet: str, bullet_w: f64) -> LaidLine {
+    let total_w: f64 = 0.0
+    for w in words {
+        total_w += w.width
+    }
+    let line_w = total_w
+    if words.len() > 0u64 {
+        let last = words[words.len() - 1u64].clone()
+        line_w -= trailing_space_width(face_for(last.font.clone(), regular, bold), last.text.clone(), last.font.clone(), ctx)
+    }
+    if line_w < 0.0 {
+        line_w = 0.0
+    }
+    let align = para.alignment ?? blood_pptx.Alignment.Left
+    let start_offset: f64 = 0.0
+    let gap_extra: f64 = 0.0
+    match align {
+        .Center => start_offset = (avail_w - line_w) / 2.0,
+        .Right => start_offset = avail_w - line_w,
+        .Justify => {
+            if !is_last && !ended_by_break && words.len() > 1u64 {
+                gap_extra = (avail_w - line_w) / (words.len() - 1u64).to_f64()
+            }
+        }
+        .Left => {}
+    }
+    if start_offset < 0.0 {
+        start_offset = 0.0
+    }
+    let max_ascent: f64 = 0.0
+    let max_height: f64 = 0.0
+    if words.is_empty() {
+        let (_a, _d, h) = line_metrics_for(para_default_font(para.clone()), ctx, regular, bold)
+        max_height = h
+        max_ascent = font_size_px(para_default_font(para.clone()), ctx) * 0.9
+    }
+    for w in words {
+        let (asc, _desc, h) = line_metrics_for(w.font.clone(), ctx, regular, bold)
+        if asc > max_ascent {
+            max_ascent = asc
+        }
+        if h > max_height {
+            max_height = h
+        }
+    }
+    let text_x = inner_x + bullet_w + start_offset
+    let runs: Vec<LineRun> = Vec.new<LineRun>()
+    if first_line && !bullet.is_empty() {
+        runs.push(LineRun { text: bullet.clone(), font: para_default_font(para.clone()), x: inner_x, width: bullet_w })
+    }
+    let pen = text_x
+    for w in words {
+        let merged = false
+        if runs.len() > 0u64 {
+            let last_i = runs.len() - 1u64
+            let prev = runs[last_i].clone()
+            let on_first = first_line && last_i == 0u64 && !bullet.is_empty()
+            if !on_first && prev.font == w.font {
+                runs[last_i].text.push(w.text.clone())
+                runs[last_i].width += w.width
+                merged = true
+            }
+        }
+        if !merged {
+            runs.push(LineRun { text: w.text.clone(), font: w.font.clone(), x: pen, width: w.width })
+        }
+        pen += w.width + gap_extra
+    }
+    LaidLine { runs, baseline_y: top_y + max_ascent, height: max_height }
+}
+
+pub fn layout_text(tf: blood_pptx.TextFrame, box: PxRect, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face) -> Vec<LaidLine> {
+    let inner_x = box.x + tf.margin_left.raw.to_f64() * ctx.sx
+    let inner_y = box.y + tf.margin_top.raw.to_f64() * ctx.sy
+    let inner_w = box.w - (tf.margin_left.raw + tf.margin_right.raw).to_f64() * ctx.sx
+    let inner_h = box.h - (tf.margin_top.raw + tf.margin_bottom.raw).to_f64() * ctx.sy
+    let lines: Vec<LaidLine> = Vec.new<LaidLine>()
+    let pen_y: f64 = 0.0
+    let num_counter: u64 = 0u64
+    let num_level: u8 = 0u8
+    let prev_autonum = false
+    let para_idx: u64 = 0u64
+    for para in tf.paragraphs {
+        match para.space_before_pt {
+            .Some(pt) => {
+                if para_idx > 0u64 {
+                    pen_y += pt * 12700.0 * ctx.sy
+                }
+            }
+            .None => {}
+        }
+        let is_autonum = match para.bullet {
+            .AutoNum { .. } => true,
+            _ => false
+        }
+        if is_autonum {
+            if prev_autonum && num_level == para.level {
+                num_counter += 1u64
+            } else {
+                match para.bullet {
+                    .AutoNum { start_at, .. } => num_counter = start_at.to_u64(),
+                    _ => {}
+                }
+                num_level = para.level
+            }
+        }
+        prev_autonum = is_autonum
+        let bullet = bullet_text_for(para.clone(), num_counter)
+        let bullet_font = para_default_font(para.clone())
+        let bullet_w = if bullet.is_empty() { 0.0 } else { measure_text(face_for(bullet_font.clone(), regular, bold), bullet.clone(), font_size_px(bullet_font.clone(), ctx)) }
+        let avail_w = inner_w - bullet_w
+        let toks = tokenize_paragraph(para.clone())
+        let words: Vec<WordBox> = Vec.new<WordBox>()
+        let first_line = true
+        for tok in toks {
+            match tok {
+                .Break => {
+                    lines.push(flush_line(words.view_of(), inner_x, avail_w, para.clone(), false, true, inner_y + pen_y, ctx, regular, bold, first_line, bullet.clone(), bullet_w))
+                    first_line = false
+                    words.clear()
+                    pen_y += lines[lines.len() - 1u64].height
+                }
+                .Word { text, font } => {
+                    let face = face_for(font.clone(), regular, bold)
+                    let size = font_size_px(font.clone(), ctx)
+                    let w_text = text.clone()
+                    let w_width = measure_text(face, w_text.clone(), size)
+                    let cur_w = words_width(words.view_of())
+                    if tf.word_wrap && !words.is_empty() && cur_w + w_width > avail_w && avail_w > 0.0 {
+                        lines.push(flush_line(words.view_of(), inner_x, avail_w, para.clone(), false, false, inner_y + pen_y, ctx, regular, bold, first_line, bullet.clone(), bullet_w))
+                        first_line = false
+                        words.clear()
+                        pen_y += lines[lines.len() - 1u64].height
+                    }
+                    if tf.word_wrap && w_width > avail_w && avail_w > 0.0 {
+                        let cps = cp_list(w_text.clone())
+                        let start: u64 = 0u64
+                        while start < cps.len() {
+                            let rest = str_from_cps(cps.slice(start, cps.len()).view_of())
+                            let n = fit_prefix_len(face, rest.clone(), size, avail_w)
+                            if start + n >= cps.len() {
+                                w_text = rest.clone()
+                                w_width = measure_text(face, w_text.clone(), size)
+                                start = cps.len()
+                            } else {
+                                let piece = str_from_cps(cps.slice(start, start + n).view_of())
+                                let pwidth = measure_text(face, piece.clone(), size)
+                                words.push(WordBox { text: piece.clone(), font: font.clone(), width: pwidth })
+                                lines.push(flush_line(words.view_of(), inner_x, avail_w, para.clone(), false, false, inner_y + pen_y, ctx, regular, bold, first_line, bullet.clone(), bullet_w))
+                                first_line = false
+                                words.clear()
+                                pen_y += lines[lines.len() - 1u64].height
+                                start += n
+                            }
+                        }
+                    }
+                    if !w_text.is_empty() {
+                        words.push(WordBox { text: w_text.clone(), font: font.clone(), width: w_width })
+                    }
+                }
+            }
+        }
+        lines.push(flush_line(words.view_of(), inner_x, avail_w, para.clone(), true, false, inner_y + pen_y, ctx, regular, bold, first_line, bullet.clone(), bullet_w))
+        pen_y += lines[lines.len() - 1u64].height
+        match para.space_after_pt {
+            .Some(pt) => pen_y += pt * 12700.0 * ctx.sy,
+            .None => {}
+        }
+        para_idx += 1u64
+    }
+    let total_h = pen_y
+    let offset: f64 = 0.0
+    match tf.anchor {
+        .Middle => {
+            if inner_h > total_h {
+                offset = (inner_h - total_h) / 2.0
+            }
+        }
+        .Bottom => {
+            if inner_h > total_h {
+                offset = inner_h - total_h
+            }
+        }
+        .Top => {}
+    }
+    if offset != 0.0 {
+        for line in mut lines {
+            line.baseline_y += offset
+        }
+    }
+    lines
+}
+
+priv fn words_width(words: [WordBox]) -> f64 {
+    let total: f64 = 0.0
+    for w in words {
+        total += w.width
+    }
+    total
+}
+
+priv struct PathSink {
+    d: std.bytes.Bytes
+    ox: f64
+    oy: f64
+    scale: f64
+    skew: f64
+}
+
+priv fn xform_pt(ox: f64, oy: f64, scale: f64, skew: f64, x: f32, y: f32) -> (f64, f64) {
+    (ox + x.to_f64() * scale + skew * (y.to_f64() * scale), oy - y.to_f64() * scale)
+}
+
+priv fn sink_push_pt(mut d: std.bytes.Bytes, ox: f64, oy: f64, scale: f64, skew: f64, x: f32, y: f32) {
+    let (px, py) = xform_pt(ox, oy, scale, skew, x, y)
+    d.push_str(blood_pptx.fmt_f64(px))
+    d.push_byte(32u8)
+    d.push_str(blood_pptx.fmt_f64(py))
+}
+
+impl text.font.OutlineSink for PathSink {
+    fn move_to(mut sink: PathSink, x: f32, y: f32) {
+        sink.d.push_byte(77u8)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, x, y)
+    }
+    fn line_to(mut sink: PathSink, x: f32, y: f32) {
+        sink.d.push_byte(76u8)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, x, y)
+    }
+    fn quad_to(mut sink: PathSink, cx: f32, cy: f32, x: f32, y: f32) {
+        sink.d.push_byte(81u8)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, cx, cy)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, x, y)
+    }
+    fn cubic_to(mut sink: PathSink, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.d.push_byte(67u8)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, c1x, c1y)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, c2x, c2y)
+        sink_push_pt(mut sink.d, sink.ox, sink.oy, sink.scale, sink.skew, x, y)
+    }
+    fn close(mut sink: PathSink) {
+        sink.d.push_byte(90u8)
+    }
+}
+
+pub fn append_text_svg(mut out: std.bytes.Bytes, tf: blood_pptx.TextFrame, box: PxRect, ctx: LayoutCtx, regular: text.font.Face, bold: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
+    let lines = layout_text(tf.clone(), box.clone(), ctx, regular, bold)
+    let scratch = text.font.Scratch.new()
+    for line in lines {
+        for run in line.runs {
+            let font = run.font.clone()
+            let size = font_size_px(font.clone(), ctx)
+            let col = run_color(font.clone())
+            let hex = blood_pptx.RgbColor.to_hex(col)
+            let face = face_for(font.clone(), regular, bold)
+            let upem = text.font.Face.metrics(face).units_per_em.to_f64()
+            let scale = if upem > 0.0 { size / upem } else { 0.0 }
+            if semantic {
+                out.push_str("<text x=\"${blood_pptx.fmt_f64(run.x)}\" y=\"${blood_pptx.fmt_f64(line.baseline_y)}\" font-size=\"${blood_pptx.fmt_f64(size)}\" fill=\"#$hex\"")
+                match font.name {
+                    .Some(n) => {
+                        if !n.is_empty() {
+                            out.push_str(" font-family=\"")
+                            xml.escape_attr(mut out, n.clone())
+                            out.push_byte(34u8)
+                        }
+                    }
+                    .None => {}
+                }
+                if font.bold == .Some(true) {
+                    out.push_str(" font-weight=\"bold\"")
+                }
+                if font.italic == .Some(true) {
+                    out.push_str(" font-style=\"italic\"")
+                }
+                out.push_byte(62u8)
+                xml.escape_text(mut out, run.text.clone())
+                out.push_str("</text>")
+            } else {
+                let sink = PathSink { d: std.bytes.Bytes.new(), ox: run.x, oy: line.baseline_y, scale, skew: if font.italic == .Some(true) { 0.2126 } else { 0.0 } }
+                let pen_x = run.x
+                let prev: Option<text.font.GlyphId> = .None
+                for cp in cp_list(run.text.clone()) {
+                    let gid = glyph_of(face, cp)
+                    match prev {
+                        .Some(p) => pen_x += face.kern_advance(p, gid).to_f64() * scale,
+                        .None => {}
+                    }
+                    sink.ox = pen_x
+                    try { face.outline_into(gid, mut scratch, mut sink)? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
+                    pen_x += face.advance_width(gid).to_f64() * scale
+                    prev = .Some(gid)
+                }
+                if !sink.d.is_empty() {
+                    out.push_str("<path fill=\"#$hex\" d=\"")
+                    out.push_bytes(sink.d.view_of())
+                    out.push_str("\"/>")
+                }
+            }
+            if font.underline == .Some(true) {
+                let uy = line.baseline_y + size * 0.12
+                let uh = if size * 0.06 > 1.0 { size * 0.06 } else { 1.0 }
+                out.push_str("<rect x=\"${blood_pptx.fmt_f64(run.x)}\" y=\"${blood_pptx.fmt_f64(uy)}\" width=\"${blood_pptx.fmt_f64(run.width)}\" height=\"${blood_pptx.fmt_f64(uh)}\" fill=\"#$hex\"/>")
+            }
+        }
+    }
+}
+
+pub fn label_width(face: text.font.Face, s: str, size_px: f64) -> f64 {
+    measure_text(face, s.clone(), size_px)
+}
+
+pub fn append_label_svg(mut out: std.bytes.Bytes, text: str, cx: f64, baseline_y: f64, size_px: f64, color: blood_pptx.RgbColor, face: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
+    let _ = color
+    let size_pt = size_px / 12700.0
+    let font = blood_pptx.FontStyle { size_pt: .Some(size_pt) }
+    let tf = blood_pptx.TextFrame {
+        paragraphs: [blood_pptx.Paragraph { runs: [blood_pptx.Run { text: text.clone(), font: font.clone() }] }],
+        word_wrap: false,
+        anchor: blood_pptx.Anchor.Top,
+        margin_left: blood_pptx.Emu { raw: 0 },
+        margin_right: blood_pptx.Emu { raw: 0 },
+        margin_top: blood_pptx.Emu { raw: 0 },
+        margin_bottom: blood_pptx.Emu { raw: 0 }
+    }
+    let w = measure_text(face, text.clone(), size_px)
+    append_text_svg(mut out, tf.clone(), PxRect { x: cx - w / 2.0, y: baseline_y - size_px, w: w + 4.0, h: size_px * 2.0 }, LayoutCtx { sx: 1.0 / 12700.0, sy: 1.0 / 12700.0 }, face, face, semantic)?
+}

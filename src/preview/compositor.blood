@@ -1,0 +1,87 @@
+namespace blood_pptx.preview
+
+/// Alpha-over composite `src` onto `dst` at pixel offset `(dx, dy)` (clipped).
+/// Both images are straight RGBA8. Pure Blood; used to layer decoded pictures
+/// between vector batches in Z-order.
+pub fn composite_over(mut dst: image.Image, src: image.Image, dx: i64, dy: i64) {
+    let dw = dst.w.to_i64()
+    let dh = dst.h.to_i64()
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let sy: i64 = 0i64
+    while sy < sh {
+        let ty = dy + sy
+        if ty >= 0i64 && ty < dh {
+            let sx: i64 = 0i64
+            while sx < sw {
+                let tx = dx + sx
+                if tx >= 0i64 && tx < dw {
+                    let sidx = (sy * sw + sx) * 4i64
+                    let didx = (ty * dw + tx) * 4i64
+                    blend_pixel(mut dst, src, sidx.to_u64(), didx.to_u64())
+                }
+                sx += 1i64
+            }
+        }
+        sy += 1i64
+    }
+}
+
+priv fn blend_pixel(mut dst: image.Image, src: image.Image, sidx: u64, didx: u64) {
+    let sa = src.pixels[sidx + 3u64].to_f64() / 255.0
+    if sa <= 0.0 {
+        return
+    }
+    let da = dst.pixels[didx + 3u64].to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        return
+    }
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let sc = src.pixels[sidx + c].to_f64()
+        let dc = dst.pixels[didx + c].to_f64()
+        let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a
+        dst.pixels[didx + c] = oc.to_i64().to_u8()
+        c += 1u64
+    }
+    dst.pixels[didx + 3u64] = (out_a * 255.0).to_i64().to_u8()
+}
+
+/// Crop a sub-rectangle (in source pixels, clipped) from `src`.
+pub fn crop_pixels(src: image.Image, x: i64, y: i64, w: i64, h: i64) -> image.Image fails { blood_pptx.PptxError } {
+    if w <= 0i64 || h <= 0i64 || x < 0i64 || y < 0i64 || x + w > src.w.to_i64() || y + h > src.h.to_i64() {
+        fail blood_pptx.PptxError.InvalidArgument { message: "crop rectangle outside image" }
+    }
+    let pixels: Vec<u8> = Vec.new<u8>()
+    let row: i64 = 0i64
+    while row < h {
+        let start = ((y + row) * src.w.to_i64() + x) * 4i64
+        let col: i64 = 0i64
+        while col < w * 4i64 {
+            pixels.push(src.pixels[(start + col).to_u64()])
+            col += 1i64
+        }
+        row += 1i64
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// Solid-filled RGBA8 image.
+pub fn solid_image(w: u32, h: u32, color: blood_pptx.RgbColor) -> image.Image {
+    let pixels: Vec<u8> = Vec.new<u8>()
+    let i = w.to_u64() * h.to_u64()
+    while i > 0u64 {
+        pixels.push(color.r)
+        pixels.push(color.g)
+        pixels.push(color.b)
+        pixels.push(255u8)
+        i -= 1u64
+    }
+    image.Image { w, h, pixels }
+}
+
+pub fn surface_to_image(move surf: svg.Surface) -> image.Image {
+    let svg.Surface { width, height, pixels } = move surf
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+}

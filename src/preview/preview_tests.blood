@@ -1,0 +1,92 @@
+namespace blood_pptx.preview
+
+priv fn small_rect(l: i64, t: i64, w: i64, h: i64) -> blood_pptx.Rect {
+    blood_pptx.Rect {
+        left: blood_pptx.Emu { raw: l },
+        top: blood_pptx.Emu { raw: t },
+        width: blood_pptx.Emu { raw: w },
+        height: blood_pptx.Emu { raw: h },
+        rotation_deg: 0.0
+    }
+}
+
+priv fn small_opts(w: u32) -> PreviewOptions {
+    PreviewOptions { width_px: w, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+}
+
+test "svg contains shapes and text" {
+    let prs = blood_pptx.Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let id = slide.add_autoshape(mut prs, blood_pptx.PresetGeometry.Rect, small_rect(914400, 914400, 3657600, 1828800))?
+    slide.set_shape_fill(mut prs, id.to_u32(), blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 255, g: 0, b: 0 }, alpha: 255u8 })?
+    slide.set_shape_text(mut prs, id.to_u32(), blood_pptx.TextFrame.plain("Label"))?
+    let svg = render_slide_svg(prs, 0u64, small_opts(640u32))?
+    assert svg.contains("<rect")
+    assert svg.contains("FF0000")
+    assert svg.contains("Label")
+    assert svg.contains("<text")
+    let outlined = render_slide_svg(prs, 0u64, PreviewOptions { width_px: 640u32, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: true })?
+    assert outlined.contains("<path")
+    assert !outlined.contains("<text")
+}
+
+test "png dimensions and pixels" {
+    let prs = blood_pptx.Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let id = slide.add_autoshape(mut prs, blood_pptx.PresetGeometry.Rect, small_rect(4572000, 2286000, 3048000, 2286000))?
+    slide.set_shape_fill(mut prs, id.to_u32(), blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 200, g: 30, b: 30 }, alpha: 255u8 })?
+    let tid = slide.add_textbox(mut prs, small_rect(914400, 914400, 3657600, 914400))?
+    let tf = blood_pptx.TextFrame.plain("Hello")
+    tf.paragraphs[0].runs[0].font.size_pt = .Some(32.0)
+    tf.paragraphs[0].runs[0].font.color = .Some(blood_pptx.RgbColor { r: 0, g: 0, b: 0 })
+    slide.set_shape_text(mut prs, tid.to_u32(), tf)?
+    let png = render_slide_png(prs, 0u64, small_opts(640u32))?
+    assert png.len() > 8u64
+    assert png[0] == 0x89u8 && png[1] == 0x50u8
+    let img = render_slide_rgba(prs, 0u64, small_opts(640u32))?
+    assert img.w == 640u32
+    assert img.h == 360u32
+    let corner = (img.pixels[0]).to_u64()
+    assert corner == 255u64
+    let center_idx = (180u64 * 640u64 + 320u64) * 4u64
+    assert img.pixels[center_idx] > 150u8
+    assert img.pixels[center_idx + 1u64] < 100u8
+    let dark: u64 = 0u64
+    let i: u64 = 0u64
+    while i < img.pixels.len() / 4u64 {
+        let y = i / 640u64
+        if y < 90u64 && img.pixels[i * 4u64] < 80u8 && img.pixels[i * 4u64 + 1u64] < 80u8 {
+            dark += 1u64
+        }
+        i += 1u64
+    }
+    assert dark > 20u64
+}
+
+test "table and chart preview svg" {
+    let prs = blood_pptx.Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    slide.add_table(mut prs, 2u64, 2u64, small_rect(914400, 914400, 3657600, 1828800))?
+    let data = blood_pptx.CategoryChartData {
+        categories: ["A", "B"],
+        series: [blood_pptx.ChartSeries { name: "S", values: [4.0, 9.0] }]
+    }
+    slide.add_chart(mut prs, blood_pptx.ChartKind.ColumnClustered, data.clone(), small_rect(5486400, 914400, 3657600, 2743200))?
+    let svg = render_slide_svg(prs, 0u64, small_opts(800u32))?
+    assert svg.contains("<rect")
+    assert svg.contains("<polygon") || svg.contains("<polyline") || svg.contains("#4F81BD")
+    let png = render_slide_png(prs, 0u64, small_opts(800u32))?
+    assert png[1] == 0x50u8
+}
+
+test "preview slide out of range" {
+    let prs = blood_pptx.Presentation.new()
+    let ok = try {
+        let _s = render_slide_svg(prs, 5u64, small_opts(320u32))?
+        true
+    } catch { _ => false }
+    assert !ok
+}
