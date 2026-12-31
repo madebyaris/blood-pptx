@@ -74,7 +74,7 @@ test "table and chart preview svg" {
         categories: ["A", "B"],
         series: [blood_pptx.ChartSeries { name: "S", values: [4.0, 9.0] }]
     }
-    slide.add_chart(mut prs, blood_pptx.ChartKind.ColumnClustered, data.clone(), small_rect(5486400, 914400, 3657600, 2743200))?
+    slide.add_chart(mut prs, blood_pptx.ChartKind.ColumnClustered, data, small_rect(5486400, 914400, 3657600, 2743200))?
     let svg = render_slide_svg(prs, 0u64, small_opts(800u32))?
     assert svg.contains("<rect")
     assert svg.contains("<polygon") || svg.contains("<polyline") || svg.contains("#4F81BD")

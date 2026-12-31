@@ -212,7 +212,7 @@ priv fn ser_elem(data: CategoryChartData, s_idx: u64, kind: ChartKind) -> XmlEle
     let tx_ref = XmlElem.new("c:strRef")
     let tx_f = XmlElem.new("c:f")
     let tx_ref_text: str = "Sheet1!$"
-    let tx_ref_text2: str = tx_ref_text.clone()
+    let tx_ref_text2: str = tx_ref_text
     tx_ref_text2.push(col.clone())
     tx_ref_text2.push("$1")
     tx_f.append(.Text(tx_ref_text2.clone()))

@@ -107,7 +107,7 @@ test "embedded xlsx opens as zip" {
         categories: ["A"],
         series: [ChartSeries { name: "S", values: [1.0] }]
     }
-    let bytes = build_embedded_xlsx(data.clone())
+    let bytes = build_embedded_xlsx(data)
     let arch = zip.Archive.from_bytes(bytes.view_of())?
     assert zip.Archive.find(arch, "xl/workbook.xml").is_some()
     assert zip.Archive.find(arch, "xl/worksheets/sheet1.xml").is_some()

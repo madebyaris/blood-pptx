@@ -555,7 +555,7 @@ pub fn append_label_svg(mut out: std.bytes.Bytes, text: str, cx: f64, baseline_y
     let _ = color
     let font = blood_pptx.FontStyle { size_pt: .Some(size_px) }
     let tf = blood_pptx.TextFrame {
-        paragraphs: [blood_pptx.Paragraph { runs: [blood_pptx.Run { text: text.clone(), font: font.clone() }] }],
+        paragraphs: [blood_pptx.Paragraph { runs: [blood_pptx.Run { text: text.clone(), font: font }] }],
         word_wrap: false,
         anchor: blood_pptx.Anchor.Top,
         margin_left: blood_pptx.Emu { raw: 0 },
@@ -564,5 +564,5 @@ pub fn append_label_svg(mut out: std.bytes.Bytes, text: str, cx: f64, baseline_y
         margin_bottom: blood_pptx.Emu { raw: 0 }
     }
     let w = measure_text(face, text.clone(), size_px)
-    append_text_svg(mut out, tf.clone(), PxRect { x: cx - w / 2.0, y: baseline_y - size_px, w: w + 4.0, h: size_px * 2.0 }, LayoutCtx { sx: 1.0 / 12700.0, sy: 1.0 / 12700.0 }, face, face, semantic)?
+    append_text_svg(mut out, tf, PxRect { x: cx - w / 2.0, y: baseline_y - size_px, w: w + 4.0, h: size_px * 2.0 }, LayoutCtx { sx: 1.0 / 12700.0, sy: 1.0 / 12700.0 }, face, face, semantic)?
 }

@@ -173,7 +173,7 @@ priv fn flush(mut prs: Presentation) -> () fails { PptxError } {
             let doc = prs.slides[i].doc.clone()
             let uri = prs.slides[i].uri.clone()
             let bytes = doc.to_bytes()
-            opc_put(mut prs.archive, uri.clone(), bytes.view_of(), zip.Method.Deflated)?
+            opc_put(mut prs.archive, uri, bytes.view_of(), zip.Method.Deflated)?
             prs.slides[i].dirty = false
         }
         i += 1u64
@@ -317,7 +317,7 @@ pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 f
     opc_put(mut prs.archive, uri.clone(), doc.to_bytes().view_of(), zip.Method.Deflated)?
     opc_ensure_override(mut prs.archive, uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")?
     let srels = opc_load_rels(prs.archive, uri.clone())?
-    let lrid = rels_add(mut srels, REL_SLIDE_LAYOUT, relative_target(uri.clone(), layout_uri.clone()))
+    let lrid = rels_add(mut srels, REL_SLIDE_LAYOUT, relative_target(uri.clone(), layout_uri))
     let _ = lrid
     opc_save_rels(mut prs.archive, uri.clone(), srels.view_of())?
     let prels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
