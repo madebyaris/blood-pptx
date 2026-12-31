@@ -173,7 +173,7 @@ priv fn preload_slide_media(prs: blood_pptx.Presentation, slide_index: u64) -> M
                         .None => {
                             match prs.stream_media.lookup(media_uri.clone()) {
                                 .Some(meta) => {
-                                    let bytes: Vec<u8> = try { blood_pptx.zip_read_entry_from_file(prs.stream_path.clone(), meta.clone())? } catch { _ => fail blood_pptx.PptxError.InvalidPart { uri: media_uri.clone(), reason: "streaming media read failed".clone() } }
+                                    let bytes: Vec<u8> = try { blood_pptx.zip_read_entry_from_file(prs.stream_path.clone(), meta.clone())? } catch { _ => fail blood_pptx.PptxError.InvalidPart { uri: media_uri.clone(), reason: "streaming media read failed" } }
                                     map.insert(media_uri.clone(), bytes)
                                 }
                                 .None => {}

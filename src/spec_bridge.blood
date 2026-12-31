@@ -274,7 +274,7 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                 let (u, _mime) = embed_image_prs(mut prs, img.bytes.view_of())?
                 u.clone()
             } else {
-                "".clone()
+                ""
             }
             if media_uri != "" {
                 let rid: str = rels_add(mut slide_rels, REL_IMAGE, relative_target(slide_uri_str.clone(), media_uri.clone()))
@@ -293,7 +293,7 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             if anchor != u64.MAX {
                 let cut: u64 = anchor + 8u64
                 let spliced: str = xml_text[0u64..cut].clone()
-                spliced.push(bg_xml.clone())
+                spliced.push(bg_xml)
                 spliced.push(xml_text[cut..xml_text.len()].clone())
                 xml_text = spliced.clone()
             }
@@ -344,7 +344,7 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             }
             if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
-                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml".clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml".clone())?
+                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
                 let mrid = prs.pres_rels_add(REL_NOTES_MASTER.clone(), relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))?
                 if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
                     let lst = XmlElem.new("p:notesMasterIdLst")
@@ -367,7 +367,7 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                     paras_xml.push("</a:t></a:r></a:p>")
                 }
             }
-            let seg: str = "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>".clone()
+            let seg: str = "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
             let seg_at: u64 = find_at(notes_xml.clone(), seg.clone(), 0u64)
             if seg_at != u64.MAX {
                 let spliced3: str = notes_xml[0u64..seg_at].clone()
@@ -376,7 +376,7 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                 notes_xml = spliced3.clone()
             }
             opc_put(mut prs.archive, n_uri.clone(), std.bytes.of_str(notes_xml.clone()).view_of(), zip.Method.Deflated)?
-            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml".clone())?
+            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")?
             let nrels: Vec<Rel> = Vec.new<Rel>()
             let _r1 = rels_add(mut nrels, REL_NOTES_MASTER, relative_target(n_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
             let _r2 = rels_add(mut nrels, REL_SLIDE, relative_target(n_uri.clone(), slide_uri_str.clone()))

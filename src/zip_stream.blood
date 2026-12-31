@@ -592,12 +592,12 @@ pub fn zip_write_file(out_path: str, src_path: str, move parts: Vec<OutPart>) ->
 /// against the presentation media index. The part is streamed into the ZIP
 /// at save time (see Presentation.save_streaming).
 pub fn Presentation.register_file_media(mut prs: Presentation, disk_path: str, ext: str) -> str needs { std.sys.Fs } fails { PptxError } {
-    let fsize: u64 = match try { std.sys.Fs.stat(disk_path.clone())?.len } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file not found".clone() } } {
+    let fsize: u64 = match try { std.sys.Fs.stat(disk_path.clone())?.len } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file not found" } } {
         v => v,
     }
     let crc_state: u32 = 0u32
     {
-        let fd: std.os.Fd = match try { std.sys.Fs.open(disk_path.clone(), .Read)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file open failed".clone() } } {
+        let fd: std.os.Fd = match try { std.sys.Fs.open(disk_path.clone(), .Read)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file open failed" } } {
             v => v,
         }
         defer std.sys.Fs.close_quiet(move fd)
@@ -606,7 +606,7 @@ pub fn Presentation.register_file_media(mut prs: Presentation, disk_path: str, e
         while done < fsize {
             let want: u64 = if fsize - done > 65536u64 { 65536u64 } else { fsize - done }
             chunk.clear()
-            let got: u64 = match try { std.sys.Fs.read_at(fd, done, want, mut chunk)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file read failed".clone() } } {
+            let got: u64 = match try { std.sys.Fs.read_at(fd, done, want, mut chunk)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file read failed" } } {
                 v => v,
             }
             if got == 0u64 {

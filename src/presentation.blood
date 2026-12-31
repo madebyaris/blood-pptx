@@ -354,7 +354,7 @@ priv fn ensure_core_part(mut prs: Presentation) -> () fails { PptxError } {
 
 pub fn Presentation.to_bytes(mut prs: Presentation) -> Vec<u8> fails { PptxError } {
     if !prs.file_parts.is_empty() {
-        fail PptxError.InvalidArgument { message: "deck has file-backed media parts; use save/save_streaming".clone() }
+        fail PptxError.InvalidArgument { message: "deck has file-backed media parts; use save/save_streaming" }
     }
     flush(mut prs)?
     zip.Archive.to_bytes(prs.archive)
