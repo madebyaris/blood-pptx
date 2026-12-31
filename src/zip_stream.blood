@@ -427,6 +427,19 @@ pub fn zip_central_from_file(path: str) -> Vec<ZipEntryMeta> needs { std.sys.Fs 
 pub fn zip_read_entry_from_file(path: str, m: ZipEntryMeta) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
     let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
+    zip_read_entry_at_fd(fd, m)?
+}
+
+pub fn zip_read_raw_at_fd(fd: std.os.Fd, m: ZipEntryMeta) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, m.data_off, m.comp_size, mut raw)?
+    if got < m.comp_size {
+        fail .BadZip
+    }
+    raw.view_of().to_vec()
+}
+
+pub fn zip_read_entry_at_fd(fd: std.os.Fd, m: ZipEntryMeta) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let got: u64 = std.sys.Fs.read_at(fd, m.data_off, m.comp_size, mut raw)?
     if got < m.comp_size { fail .BadZip }
@@ -580,14 +593,17 @@ pub fn Presentation.open_streaming(path: str) -> Presentation needs { std.sys.Fs
     let metas: Vec<ZipEntryMeta> = try { zip_central_from_file(path.clone())? } catch { _ => fail PptxError.InvalidPart { uri: path.clone(), reason: "streaming zip central directory read failed" } }
     let arch: zip.Archive = zip.Archive.new()
     let stream_media: Map<str, ZipEntryMeta> = Map.new<str, ZipEntryMeta>()
+    let sfd: std.os.Fd = try { std.sys.Fs.open(path.clone(), .Read)? } catch { _ => fail PptxError.InvalidPart { uri: path.clone(), reason: "streaming open failed" } }
+    defer std.sys.Fs.close_quiet(move sfd)
     for m in metas.view_of() {
         let is_media: bool = m.path.starts_with("ppt/media/") || m.path.starts_with("ppt/embeddings/")
         if is_media {
             stream_media.insert(m.path.clone(), m.clone())
         } else {
-            let bytes: Vec<u8> = try { zip_read_entry_from_file(path.clone(), m.clone())? } catch { _ => fail PptxError.InvalidPart { uri: m.path.clone(), reason: "streaming part read failed" } }
+            let comp: Vec<u8> = try { zip_read_raw_at_fd(sfd, m.clone())? } catch { _ => fail PptxError.InvalidPart { uri: m.path.clone(), reason: "streaming part read failed" } }
             let method: zip.Method = if m.method == 0u32 { zip.Method.Stored } else { zip.Method.Deflated }
-            match try { opc_put(mut arch, m.path.clone(), bytes.view_of(), method)?; true } catch { _ => false } {
+            let entry: zip.Entry = zip.Entry { path: m.path.clone(), method: method, crc32: m.crc, uncompressed_size: m.raw_size, raw_compressed: comp }
+            match try { zip.Archive.put_entry(mut arch, move entry)?; true } catch { _ => false } {
                 true => {}
                 false => fail PptxError.InvalidPart { uri: m.path.clone(), reason: "streaming part store failed" },
             }

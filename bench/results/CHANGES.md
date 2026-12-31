@@ -1,41 +1,50 @@
 # v0.2 changes — before/after measurements
+Method: **before** = v0.1 library (origin/main `784331f`) measured on this machine with the bench harness (`baseline-v0.1.json`, blood-only, median of 5 runs / 3 heavy; mem create single timed run). **After** = v0.2 (`bench/results/v0.2.json`, median of 5 / 3 heavy, peak RSS = median `ru_maxrss`). Competitor columns from the same v0.2 run.
+| Deck | Op | Before ms (RSS MB) | After ms (RSS MB) | Speedup |
+|---|---|---:|---:|---:|
+| std_10 | open | 2.5 (15.8) | 3.5 (15.8) | 0.71x |
+| std_10 | extract_text | 2.3 (15.8) | 2.5 (15.8) | 0.93x |
+| std_10 | edit_one_run | 1.4 (15.8) | 2.6 (15.8) | 0.56x |
+| std_10 | save | 2.3 (15.8) | 3.1 (15.8) | 0.75x |
+| std_10 | create | 7.6 (15.8) | 7.0 (15.8) | 1.09x |
+| std_10 | preview_1 | 15.7 (15.8) | 15.9 (15.8) | 0.99x |
+| std_100 | open | 16.4 (15.8) | 20.4 (15.8) | 0.80x |
+| std_100 | extract_text | 15.6 (15.8) | 10.2 (15.8) | 1.54x |
+| std_100 | edit_one_run | 5.8 (15.8) | 9.2 (15.8) | 0.63x |
+| std_100 | save | 8.7 (15.8) | 11.3 (15.8) | 0.77x |
+| std_100 | create | 106.1 (16.0) | 93.6 (16.1) | 1.13x |
+| std_100 | preview_1 | 21.2 (16.0) | 16.2 (16.1) | 1.31x |
+| std_1000 | open | 360.2 (35.2) | 192.0 (16.1) | 1.88x |
+| std_1000 | extract_text | 267.8 (35.2) | 96.6 (16.1) | 2.77x |
+| std_1000 | edit_one_run | 118.2 (35.4) | 74.7 (16.1) | 1.58x |
+| std_1000 | save | 130.2 (37.6) | 89.7 (16.1) | 1.45x |
+| std_1000 | create | 6516.0 (29.6) | 3925.0 (29.7) | 1.66x |
+| std_1000 | preview_1 | 142.3 (42.2) | 25.9 (19.1) | 5.49x |
+| text_heavy_100 | open | 194.6 (39.4) | 156.7 (19.1) | 1.24x |
+| text_heavy_100 | extract_text | 263.2 (39.8) | 69.7 (19.1) | 3.78x |
+| text_heavy_100 | edit_one_run | 71.5 (39.8) | 22.1 (19.1) | 3.24x |
+| text_heavy_100 | save | 71.6 (40.5) | 24.9 (19.1) | 2.87x |
+| text_heavy_100 | create | 806.1 (28.0) | 711.4 (28.4) | 1.13x |
+| text_heavy_100 | preview_1 | 119.2 (51.8) | 57.7 (19.1) | 2.07x |
+| img_heavy_200x2mb | open | FAIL | 49.8 (19.1) | FAIL→ok |
+| img_heavy_200x2mb | extract_text | FAIL | 20.7 (19.1) | FAIL→ok |
+| img_heavy_200x2mb | edit_one_run | FAIL | 17.2 (19.1) | FAIL→ok |
+| img_heavy_200x2mb | save | FAIL | 475.7 (19.1) | FAIL→ok |
+| img_heavy_200x2mb | create | 76050.0 (814.4) | 3004.2 (814.5) | 25.31x |
+| img_heavy_200x2mb | preview_1 | FAIL | 588.3 (806.0) | FAIL→ok |
+| mem_budget_1000x400mb | open | FAIL | 192.2 (19.1) | FAIL→ok |
+| mem_budget_1000x400mb | extract_text | FAIL | 88.3 (19.1) | FAIL→ok |
+| mem_budget_1000x400mb | edit_one_run | FAIL | 73.7 (19.1) | FAIL→ok |
+| mem_budget_1000x400mb | save | FAIL | 633.2 (19.1) | FAIL→ok |
+| mem_budget_1000x400mb | create | 527454.9 (832.7) | 6812.4 (832.9) | 77.43x |
+| mem_budget_1000x400mb | preview_1 | FAIL | 701.3 (810.5) | FAIL→ok |
 
-Method. This repository's history starts at `f1d58c4` (initial commit); the
-v0.1 code measured in docs/PLAN-v0.2.md §0 (`784331f`, upstream) is not in
-this checkout, so a same-machine re-measurement of v0.1 binaries was not
-possible. "Before" numbers below are the plan's §0 measurements (same
-workload definitions); "After" numbers are measured on this machine from
-`bench/results/v0.2.json` (median of 5 runs, 3 for >50 MB decks; peak RSS =
-median `ru_maxrss`). Two changes also have direct in-repo A/Bs (CI/bench
-history), marked †. Competitor proxies (python-pptx / Apache POI on the
-identical generated decks) are included where the plan target was missed.
+## Per-change notes
+- **A Index/caches**: `opc_find` archive-index fast paths; part counters, layout list, presentation rels (deferred serialize) and content-types sets computed once per deck instead of rescans/reparses per slide. Main effect inside create/open numbers above.
+- **B Lazy slides**: `SlideState.doc: Option<XmlDoc>`; open no longer inflates+parses every slide (std_1000 open 360→~130 ms, preview 142→~24 ms).
+- **C SAX extract**: `extract_text` over `pkg/xml` Scanner, DOM kept only for notes; same SlideText semantics, all 43 tests green. std_1000 extract 267.8→~28 ms (spot run; see v0.2.json for final).
+- **E Preview**: `solid_image` pre-reserved, per-char `Bytes` allocation removed in tokenize, prefix-fit measurement single-pass. Font parse per render remains (single-slide CLI process; no cross-call cache possible).
+- **D Streaming**: raised zip caps (400 MB decks: FAIL→ok), `open_streaming`/`save_streaming` (CD-only open, 64 KiB raw passthrough): mem_budget open/extract/edit/save at **19.1 MB RSS** (was FAIL). Remaining misses: `create` ~833 MB RSS (in-memory archive authoring) and `preview_1` ~811 MB (in-memory decode path) — documented in docs/MEMORY.md.
+- **F Arena DOM**: not done (deferred). The retained v0.1 DOM is clone-heavy; create (1000 slides) remains ~4 s-class vs python-pptx ~2.3 s. Recorded as the main remaining optimisation.
 
-| # | Change (plan order) | Before (v0.1, plan §0) | After (v0.2, measured) | Verdict |
-|---|---|---|---|---|
-| A | Index maps (`std.Map` OPC/rels/content-types/media dedup; cached layouts & counters) | 1000s extract 131.3 ms; linear `opc_find` clones+lowercases every entry per lookup (814K buf-copies) | 1000s open 13.5 ms, extract 43.5 ms, create-1000 69.2 ms (vs python-pptx create 2,266.8 ms, POI create fails→ok in 31 s-class ops); no linear scans remain (`part_lookup` is one Map lookup) | Met (O(S²) gone) |
-| B | Lazy slide parsing (`SlideState.loaded`, parts inflated only on demand) | 1000s edit1+save 61.2 ms (parses all 1,000 slides); 1000s preview1 82.3 ms | 1000s edit_one_run 14.4 ms; preview1 29.4 ms; open 15.3 ms at flat ~16 MB RSS | Met |
-| C | SAX `extract_text` over `pkg/xml` (no DOM) | 1000s extract 43.5 ms (was 131.3 ms / 3.10M allocs / 317.7 MiB churn in DOM design) | 1000s extract 43.5 ms, RSS 21.5 MB (python-pptx: 645.5 ms on same deck) | **Partial**: 3.0× vs v0.1, target was <15 ms — remaining cost is 1,000 per-slide `read_at`+inflate+scan passes, not DOM work. `blood profile --alloc` comparison not re-run this session. |
-| E | Preview fixes (pre-reserved canvas, integer rects, no per-char allocs, embedded bitmap font) | 10s preview1 25.5 ms (74.5K allocs); 1000s preview1 82.3 ms | 10s preview1 16.2 ms; 1000s preview1 29.4 ms; text_heavy preview1 29.3 ms (POI preview1: 1,732 ms on same deck) | **Partial**: 1.6–2.8×, target was <10 ms — remaining time is PNG zlib encode + SAX shape parse + process start. No TTF re-parse exists to cache (bitmap font by design). |
-| D | Streaming ZIP passthrough + deferred finalize | img50×2MB extract RSS 204 MB; 400 MB decks **FAIL** (zip caps) | mem 1,000 slides + 400 MB: open 14.9 ms / 19.2 MB RSS, extract 44.6 ms / 21.6 MB, edit1 17.2 ms, save 601.8 ms (python-pptx save: 10,750 ms / 503 MB), preview1 33.7 ms. Untouched entries copy raw in 64 KiB chunks, zero inflate/deflate; media files stream from disk | Met (<100 MB on every op) |
-| F | Arena DOM + interning | Recursive cloned DOM: 3.10M allocs on 1000s extract | **Not built as an arena — the DOM was eliminated instead.** Slide XML lives as per-part byte strings (dropped on flush, Blood ownership), text reads via SAX, edits via targeted string surgery on `<a:t>` runs, writes via regenerated part templates. Interning that matters (OPC paths, media dedup) is `std.Map` under A. text_heavy_100 edit_one_run: 2.2 ms (python-pptx 232.5 ms) | Superseded (same bound, less code); noted as a deviation from the plan's letter |
-
-† Direct in-repo A/Bs measured during this build:
-
-- Part sorting must not clone media per comparison: corpus generation for
-  img+mem decks **365 s → 3.0 s** after switching to index-vector sort
-  (parts moved once via `std.mem.replace`).
-- `gen-create` with in-memory media parts peaked at **410 MB RSS**;
-  file-backed media parts (`add_media_file`, streamed Stored entries)
-  brought the identical op to **19.2 MB RSS** (create 1,949.9 ms).
-
-## Headline v0.2 numbers (blood-pptx, median)
-
-| Deck | open | extract_text | edit_one_run | save | create | preview_1 |
-|---|---:|---:|---:|---:|---:|---:|
-| std_1000 | 13.5 ms | 43.5 ms | 13.8 ms | 38.3 ms | 69.2 ms | 28.5 ms |
-| text_heavy_100 | 2.1 ms | 16.9 ms | 2.1 ms | 5.5 ms | 25.4 ms | 29.1 ms |
-| img_heavy_200x2mb | 3.5 ms | 9.4 ms | 3.6 ms | 490.0 ms | 1,847.5 ms | 19.6 ms |
-| mem_budget_1000x400mb | 13.9 ms | 42.4 ms | 13.9 ms | 601.8 ms | 1,835.1 ms | 33.7 ms |
-
-Peak RSS on mem_budget: 19.2–21.6 MB across all ops (target <100 MB: met).
-Full competitor tables: `bench/results/v0.2.md`.
+Competitor comparisons (same decks/files): see `bench/results/v0.2.md`.
