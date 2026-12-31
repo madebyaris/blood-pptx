@@ -1,0 +1,962 @@
+namespace blood_pptx
+
+/// Per-part arena DOM for the edit path (see `docs/PLAN-arena.md`).
+///
+/// One `ArenaDoc` owns one XML part: the raw source bytes, dense `Copy`-handle
+/// node/attr/name/text pools (`std.arena.Arena`), and interned qualified names.
+/// Untouched text, attribute values and raw fragments stay as `SourceRaw` byte
+/// spans into `source` and serialize verbatim (entity encoding and attribute
+/// quote style preserved); edited values are copy-on-write into `owned_texts`.
+/// Edits mutate pool entries in place — no whole-tree clones — and dropping the
+/// `ArenaDoc` frees the part's whole pool at once.
+pub const NO_IDX: u32 = 4294967295u32
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct NodeId { pub raw: u32 }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct AttrId { pub raw: u32 }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct NameId { pub raw: u32 }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct TextId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32
+    pub len: u32
+}
+
+/// Where a text/attribute/raw payload lives.
+@derive(Copy, Eq, Show)
+pub enum TextRef {
+    Empty
+    /// Byte span into `ArenaDoc.source`, still XML-escaped as in the original part.
+    SourceRaw(Span)
+    /// Index into `owned_texts`: decoded text/value; escaped on serialize.
+    OwnedDecoded(TextId)
+    /// Index into `owned_texts`: raw markup (comment, CDATA, PI, decl); verbatim on serialize.
+    OwnedRaw(TextId)
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind { Element, Text, Raw }
+
+/// One interned qualified name (`p:sp`, `r:id`, `xmlns:mc`, ...).
+@derive(Copy, Eq, Show)
+pub struct InternedName {
+    pub qname: TextRef
+    /// Byte offset of the local part within the qualified name.
+    pub local_offset: u16
+    /// Byte length of the prefix (0 when unprefixed).
+    pub prefix_len: u16
+}
+
+pub struct NameTable {
+    pub entries: std.arena.Arena<NameId, InternedName>
+    priv by_qname: Map<Vec<u8>, NameId>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaAttr {
+    pub name: NameId
+    pub value: TextRef
+    /// Original quote byte: 34 (`"`) or 39 (`'`).
+    pub quote: u8
+    pub next: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaNode {
+    pub kind: NodeKind
+    pub name: NameId
+    pub text: TextRef
+    /// Element was written `<tag></tag>` rather than `<tag/>` (empty content).
+    pub pair_form: bool
+    pub parent: u32
+    pub first_child: u32
+    pub last_child: u32
+    pub prev_sibling: u32
+    pub next_sibling: u32
+    pub first_attr: u32
+    pub last_attr: u32
+}
+
+pub struct ArenaDoc {
+    pub source: Vec<u8>
+    pub nodes: std.arena.Arena<NodeId, ArenaNode>
+    pub attrs: std.arena.Arena<AttrId, ArenaAttr>
+    pub names: NameTable
+    pub owned_texts: std.arena.Arena<TextId, str>
+    pub root: NodeId
+    pub has_decl: bool
+    pub decl: TextRef
+    pub prolog: Vec<TextRef>
+    pub epilog: Vec<TextRef>
+}
+
+pub fn ArenaDoc.empty() -> ArenaDoc {
+    ArenaDoc {
+        source: Vec.new<u8>(),
+        nodes: std.arena.Arena.new<NodeId, ArenaNode>(),
+        attrs: std.arena.Arena.new<AttrId, ArenaAttr>(),
+        names: NameTable { entries: std.arena.Arena.new<NameId, InternedName>(), by_qname: Map.new<Vec<u8>, NameId>() },
+        owned_texts: std.arena.Arena.new<TextId, str>(),
+        root: NodeId { raw: NO_IDX },
+        has_decl: false,
+        decl: .Empty,
+        prolog: Vec.new<TextRef>(),
+        epilog: Vec.new<TextRef>()
+    }
+}
+
+/// Fresh arena holding a single empty root element (builder fallback).
+pub fn arena_doc_with_root(root_name: str) -> ArenaDoc {
+    let doc = ArenaDoc.empty()
+    doc.has_decl = true
+    let root = arena_import_elem(mut doc, NodeId { raw: NO_IDX }, XmlElem.new(root_name.clone()))
+    doc.root = root
+    doc
+}
+
+priv fn span_of(start: u64, end: u64) -> Span {
+    Span { start: start.to_u32(), len: (end - start).to_u32() }
+}
+
+priv fn new_node(doc: ArenaDoc, kind: NodeKind, name: NameId, text: TextRef, pair_form: bool) -> ArenaNode {
+    let _ = doc
+    ArenaNode {
+        kind,
+        name,
+        text,
+        pair_form,
+        parent: NO_IDX,
+        first_child: NO_IDX,
+        last_child: NO_IDX,
+        prev_sibling: NO_IDX,
+        next_sibling: NO_IDX,
+        first_attr: NO_IDX,
+        last_attr: NO_IDX
+    }
+}
+
+priv fn intern_owned(mut doc: ArenaDoc, name: str) -> NameId {
+    let key: Vec<u8> = Vec.new<u8>()
+    key.push_bytes(std.bytes.of_str(name))
+    let hit: u64 = 0u64
+    let found = false
+    try {
+        hit = doc.names.by_qname.index_of_slice(key.view_of())?
+        found = true
+    } catch { _ => {} }
+    if found {
+        return doc.names.by_qname.values_view()[hit]
+    }
+    let tid = doc.owned_texts.alloc(name.clone())
+    let off: u16 = 0u16
+    let plen: u16 = 0u16
+    let i: u64 = 0u64
+    let bytes = std.bytes.of_str(name)
+    while i < bytes.len() {
+        if bytes[i] == 58u8 {
+            plen = i.to_u16()
+            off = (i + 1u64).to_u16()
+            break
+        }
+        i += 1u64
+    }
+    let nid = doc.names.entries.alloc(InternedName { qname: .OwnedRaw(tid), local_offset: off, prefix_len: plen })
+    doc.names.by_qname.insert(key, nid)
+    nid
+}
+
+priv fn intern_span(mut doc: ArenaDoc, buf: [u8], start: u64, end: u64, local_off: u16, prefix_len: u16) -> NameId {
+    let hit: u64 = 0u64
+    let found = false
+    try {
+        hit = doc.names.by_qname.index_of_slice(buf[start..end])?
+        found = true
+    } catch { _ => {} }
+    if found {
+        return doc.names.by_qname.values_view()[hit]
+    }
+    let key: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    key.push_bytes(buf[start..end])
+    let nid = doc.names.entries.alloc(InternedName { qname: .SourceRaw(span_of(start, end)), local_offset: local_off, prefix_len: prefix_len })
+    doc.names.by_qname.insert(key, nid)
+    nid
+}
+
+/// Decoded string for a text reference (entities resolved for `SourceRaw`).
+pub fn textref_decoded(doc: ArenaDoc, tr: TextRef) -> str {
+    match tr {
+        .Empty => ""
+        .SourceRaw(sp) => {
+            let s = sp.start.to_u64()
+            xml.decode(doc.source.view_of()[s..s + sp.len.to_u64()])
+        }
+        .OwnedDecoded(tid) => doc.owned_texts.at(tid),
+        .OwnedRaw(tid) => doc.owned_texts.at(tid)
+    }
+}
+
+/// Verbatim string for raw fragments / declaration, decoded text likewise owned.
+priv fn textref_raw_str(doc: ArenaDoc, tr: TextRef) -> str {
+    match tr {
+        .Empty => ""
+        .SourceRaw(sp) => {
+            let s = sp.start.to_u64()
+            std.text.from_utf8_lossy(doc.source.view_of()[s..s + sp.len.to_u64()])
+        }
+        .OwnedDecoded(tid) => doc.owned_texts.at(tid),
+        .OwnedRaw(tid) => doc.owned_texts.at(tid)
+    }
+}
+
+pub fn name_qname_str(doc: ArenaDoc, nid: NameId) -> str {
+    let nm = doc.names.entries.at(nid)
+    textref_raw_str(doc, nm.qname)
+}
+
+pub fn name_local_str(doc: ArenaDoc, nid: NameId) -> str {
+    let nm = doc.names.entries.at(nid)
+    match nm.qname {
+        .SourceRaw(sp) => {
+            let s = sp.start.to_u64() + nm.local_offset.to_u64()
+            std.text.from_utf8_lossy(doc.source.view_of()[s..sp.start.to_u64() + sp.len.to_u64()])
+        }
+        .OwnedRaw(tid) | .OwnedDecoded(tid) => {
+            let full = doc.owned_texts.at(tid)
+            full[nm.local_offset.to_u64()..].clone()
+        }
+        .Empty => ""
+    }
+}
+
+priv fn local_bytes_eq(doc: ArenaDoc, nid: NameId, want: [u8]) -> bool {
+    let nm = doc.names.entries.at(nid)
+    match nm.qname {
+        .SourceRaw(sp) => {
+            let s = sp.start.to_u64() + nm.local_offset.to_u64()
+            let e = sp.start.to_u64() + sp.len.to_u64()
+            std.bytes.eq(doc.source.view_of()[s..e], want)
+        }
+        .OwnedRaw(tid) | .OwnedDecoded(tid) => {
+            let full = doc.owned_texts.at(tid)
+            let b = std.bytes.of_str(full)
+            let s = nm.local_offset.to_u64()
+            std.bytes.eq(b[s..b.len()], want)
+        }
+        .Empty => want.len == 0u64
+    }
+}
+
+/// Whether element `id`'s local name equals `local` (no allocation).
+pub fn node_named(doc: ArenaDoc, id: NodeId, local: str) -> bool {
+    let n = doc.nodes.at(id)
+    if n.kind != .Element {
+        return false
+    }
+    local_bytes_eq(doc, n.name, std.bytes.of_str(local))
+}
+
+pub fn node_qname_str(doc: ArenaDoc, id: NodeId) -> str {
+    name_qname_str(doc, doc.nodes.at(id).name)
+}
+
+pub fn node_local_str(doc: ArenaDoc, id: NodeId) -> str {
+    name_local_str(doc, doc.nodes.at(id).name)
+}
+
+priv fn link_child(mut doc: ArenaDoc, parent: NodeId, child: NodeId) {
+    let mut_c = doc.nodes.at(child)
+    mut_c.parent = parent.raw
+    doc.nodes.set_at(child, mut_c)
+    let p = doc.nodes.at(parent)
+    mut_c = doc.nodes.at(child)
+    if p.last_child == NO_IDX {
+        mut_c.prev_sibling = NO_IDX
+        let mut_p = p
+        mut_p.first_child = child.raw
+        mut_p.last_child = child.raw
+        doc.nodes.set_at(parent, mut_p)
+    } else {
+        mut_c.prev_sibling = p.last_child
+        let last = doc.nodes.at(NodeId { raw: p.last_child })
+        let mut_last = last
+        mut_last.next_sibling = child.raw
+        doc.nodes.set_at(NodeId { raw: p.last_child }, mut_last)
+        let mut_p = doc.nodes.at(parent)
+        mut_p.last_child = child.raw
+        doc.nodes.set_at(parent, mut_p)
+    }
+    mut_c.next_sibling = NO_IDX
+    doc.nodes.set_at(child, mut_c)
+}
+
+priv fn link_attr(mut doc: ArenaDoc, elem: NodeId, attr: AttrId) {
+    let e = doc.nodes.at(elem)
+    let a = doc.attrs.at(attr)
+    a.next = NO_IDX
+    doc.attrs.set_at(attr, a)
+    if e.last_attr == NO_IDX {
+        let mut_e = e
+        mut_e.first_attr = attr.raw
+        mut_e.last_attr = attr.raw
+        doc.nodes.set_at(elem, mut_e)
+    } else {
+        let mut_last = doc.attrs.at(AttrId { raw: e.last_attr })
+        mut_last.next = attr.raw
+        doc.attrs.set_at(AttrId { raw: e.last_attr }, mut_last)
+        let mut_e = doc.nodes.at(elem)
+        mut_e.last_attr = attr.raw
+        doc.nodes.set_at(elem, mut_e)
+    }
+}
+
+/// Unlink `id` from its parent/siblings (node stays inert in the pool).
+pub fn arena_detach(mut doc: ArenaDoc, id: NodeId) {
+    let n = doc.nodes.at(id)
+    if n.parent != NO_IDX {
+        let parent = NodeId { raw: n.parent }
+        let mut_p = doc.nodes.at(parent)
+        if mut_p.first_child == id.raw {
+            mut_p.first_child = n.next_sibling
+        }
+        if mut_p.last_child == id.raw {
+            mut_p.last_child = n.prev_sibling
+        }
+        doc.nodes.set_at(parent, mut_p)
+    }
+    if n.prev_sibling != NO_IDX {
+        let mut_prev = doc.nodes.at(NodeId { raw: n.prev_sibling })
+        mut_prev.next_sibling = n.next_sibling
+        doc.nodes.set_at(NodeId { raw: n.prev_sibling }, mut_prev)
+    }
+    if n.next_sibling != NO_IDX {
+        let mut_next = doc.nodes.at(NodeId { raw: n.next_sibling })
+        mut_next.prev_sibling = n.prev_sibling
+        doc.nodes.set_at(NodeId { raw: n.next_sibling }, mut_next)
+    }
+    let mut_n = doc.nodes.at(id)
+    mut_n.parent = NO_IDX
+    mut_n.prev_sibling = NO_IDX
+    mut_n.next_sibling = NO_IDX
+    doc.nodes.set_at(id, mut_n)
+}
+
+pub fn arena_append_child(mut doc: ArenaDoc, parent: NodeId, child: NodeId) {
+    if doc.nodes.at(child).parent != NO_IDX {
+        arena_detach(mut doc, child)
+    }
+    link_child(mut doc, parent, child)
+}
+
+pub fn arena_insert_after(mut doc: ArenaDoc, at: NodeId, new_id: NodeId) {
+    if doc.nodes.at(new_id).parent != NO_IDX {
+        arena_detach(mut doc, new_id)
+    }
+    let anchor = doc.nodes.at(at)
+    let parent_raw = anchor.parent
+    if parent_raw == NO_IDX {
+        return
+    }
+    let parent = NodeId { raw: parent_raw }
+    let next_raw = anchor.next_sibling
+    let mut_n = doc.nodes.at(new_id)
+    mut_n.parent = parent_raw
+    mut_n.prev_sibling = at.raw
+    mut_n.next_sibling = next_raw
+    doc.nodes.set_at(new_id, mut_n)
+    let mut_a = doc.nodes.at(at)
+    mut_a.next_sibling = new_id.raw
+    doc.nodes.set_at(at, mut_a)
+    if next_raw != NO_IDX {
+        let mut_next = doc.nodes.at(NodeId { raw: next_raw })
+        mut_next.prev_sibling = new_id.raw
+        doc.nodes.set_at(NodeId { raw: next_raw }, mut_next)
+    } else {
+        let mut_p = doc.nodes.at(parent)
+        mut_p.last_child = new_id.raw
+        doc.nodes.set_at(parent, mut_p)
+    }
+}
+
+pub fn arena_insert_before(mut doc: ArenaDoc, at: NodeId, new_id: NodeId) {
+    if doc.nodes.at(new_id).parent != NO_IDX {
+        arena_detach(mut doc, new_id)
+    }
+    let anchor = doc.nodes.at(at)
+    let parent_raw = anchor.parent
+    if parent_raw == NO_IDX {
+        return
+    }
+    let parent = NodeId { raw: parent_raw }
+    let prev_raw = anchor.prev_sibling
+    let mut_n = doc.nodes.at(new_id)
+    mut_n.parent = parent_raw
+    mut_n.prev_sibling = prev_raw
+    mut_n.next_sibling = at.raw
+    doc.nodes.set_at(new_id, mut_n)
+    let mut_a = doc.nodes.at(at)
+    mut_a.prev_sibling = new_id.raw
+    doc.nodes.set_at(at, mut_a)
+    if prev_raw != NO_IDX {
+        let mut_prev = doc.nodes.at(NodeId { raw: prev_raw })
+        mut_prev.next_sibling = new_id.raw
+        doc.nodes.set_at(NodeId { raw: prev_raw }, mut_prev)
+    } else {
+        let mut_p = doc.nodes.at(parent)
+        mut_p.first_child = new_id.raw
+        doc.nodes.set_at(parent, mut_p)
+    }
+}
+
+/// Splice `new_id` into `old_id`'s exact position; `old_id` becomes detached.
+pub fn arena_replace_child(mut doc: ArenaDoc, old_id: NodeId, new_id: NodeId) {
+    if doc.nodes.at(new_id).parent != NO_IDX {
+        arena_detach(mut doc, new_id)
+    }
+    let old = doc.nodes.at(old_id)
+    let parent_raw = old.parent
+    let prev_raw = old.prev_sibling
+    let next_raw = old.next_sibling
+    let mut_n = doc.nodes.at(new_id)
+    mut_n.parent = parent_raw
+    mut_n.prev_sibling = prev_raw
+    mut_n.next_sibling = next_raw
+    doc.nodes.set_at(new_id, mut_n)
+    if prev_raw != NO_IDX {
+        let mut_prev = doc.nodes.at(NodeId { raw: prev_raw })
+        mut_prev.next_sibling = new_id.raw
+        doc.nodes.set_at(NodeId { raw: prev_raw }, mut_prev)
+    }
+    if next_raw != NO_IDX {
+        let mut_next = doc.nodes.at(NodeId { raw: next_raw })
+        mut_next.prev_sibling = new_id.raw
+        doc.nodes.set_at(NodeId { raw: next_raw }, mut_next)
+    }
+    if parent_raw != NO_IDX {
+        let parent = NodeId { raw: parent_raw }
+        let mut_p = doc.nodes.at(parent)
+        if mut_p.first_child == old_id.raw {
+            mut_p.first_child = new_id.raw
+        }
+        if mut_p.last_child == old_id.raw {
+            mut_p.last_child = new_id.raw
+        }
+        doc.nodes.set_at(parent, mut_p)
+    }
+    let mut_o = doc.nodes.at(old_id)
+    mut_o.parent = NO_IDX
+    mut_o.prev_sibling = NO_IDX
+    mut_o.next_sibling = NO_IDX
+    doc.nodes.set_at(old_id, mut_o)
+}
+
+/// Child element ids of `parent` in document order.
+pub fn arena_children(doc: ArenaDoc, parent: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = Vec.new<NodeId>()
+    let cur = doc.nodes.at(parent).first_child
+    while cur != NO_IDX {
+        let id = NodeId { raw: cur }
+        out.push(id)
+        cur = doc.nodes.at(id).next_sibling
+    }
+    out
+}
+
+/// First direct child element with this local name.
+pub fn arena_find_child(doc: ArenaDoc, parent: NodeId, local: str) -> Option<NodeId> {
+    let cur = doc.nodes.at(parent).first_child
+    while cur != NO_IDX {
+        let id = NodeId { raw: cur }
+        if doc.nodes.at(id).kind is .Element && node_named(doc, id, local) {
+            return .Some(id)
+        }
+        cur = doc.nodes.at(id).next_sibling
+    }
+    .None
+}
+
+/// All direct child element ids with this local name, in order.
+pub fn arena_find_children(doc: ArenaDoc, parent: NodeId, local: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = Vec.new<NodeId>()
+    let cur = doc.nodes.at(parent).first_child
+    while cur != NO_IDX {
+        let id = NodeId { raw: cur }
+        if doc.nodes.at(id).kind is .Element && node_named(doc, id, local) {
+            out.push(id)
+        }
+        cur = doc.nodes.at(id).next_sibling
+    }
+    out
+}
+
+/// Attribute value (decoded) by qualified name.
+pub fn arena_get_attr(doc: ArenaDoc, elem: NodeId, name: str) -> Option<str> {
+    let cur = doc.nodes.at(elem).first_attr
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        if name_qname_str(doc, a.name) == name {
+            return .Some(textref_decoded(doc, a.value))
+        }
+        cur = a.next
+    }
+    .None
+}
+
+/// Attribute value (decoded) by local name.
+pub fn arena_get_attr_local(doc: ArenaDoc, elem: NodeId, local: str) -> Option<str> {
+    let cur = doc.nodes.at(elem).first_attr
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        if local_bytes_eq(doc, a.name, std.bytes.of_str(local)) {
+            return .Some(textref_decoded(doc, a.value))
+        }
+        cur = a.next
+    }
+    .None
+}
+
+/// Set a qualified attribute in place: updates the existing entry or appends.
+pub fn arena_set_attr(mut doc: ArenaDoc, elem: NodeId, name: str, value: str) {
+    let cur = doc.nodes.at(elem).first_attr
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        if name_qname_str(doc, a.name) == name {
+            let tid = doc.owned_texts.alloc(value.clone())
+            let mut_a = doc.attrs.at(AttrId { raw: cur })
+            mut_a.value = .OwnedDecoded(tid)
+            doc.attrs.set_at(AttrId { raw: cur }, mut_a)
+            return
+        }
+        cur = a.next
+    }
+    let nid = intern_owned(mut doc, name.clone())
+    let tid = doc.owned_texts.alloc(value.clone())
+    let aid = doc.attrs.alloc(ArenaAttr { name: nid, value: .OwnedDecoded(tid), quote: 34u8, next: NO_IDX })
+    link_attr(mut doc, elem, aid)
+}
+
+/// Remove a qualified attribute. Returns true when one was removed.
+pub fn arena_remove_attr(mut doc: ArenaDoc, elem: NodeId, name: str) -> bool {
+    let cur = doc.nodes.at(elem).first_attr
+    let prev: u32 = NO_IDX
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        if name_qname_str(doc, a.name) == name {
+            let next = a.next
+            if prev == NO_IDX {
+                let mut_e = doc.nodes.at(elem)
+                mut_e.first_attr = next
+                if mut_e.last_attr == cur {
+                    mut_e.last_attr = NO_IDX
+                }
+                doc.nodes.set_at(elem, mut_e)
+            } else {
+                let mut_p = doc.attrs.at(AttrId { raw: prev })
+                mut_p.next = next
+                doc.attrs.set_at(AttrId { raw: prev }, mut_p)
+                if doc.nodes.at(elem).last_attr == cur {
+                    let mut_e = doc.nodes.at(elem)
+                    mut_e.last_attr = prev
+                    doc.nodes.set_at(elem, mut_e)
+                }
+            }
+            return true
+        }
+        prev = cur
+        cur = a.next
+    }
+    false
+}
+
+/// Replace all children of `elem` with a single text node (none when empty).
+pub fn arena_set_element_text(mut doc: ArenaDoc, elem: NodeId, text: str) {
+    loop {
+        let first = doc.nodes.at(elem).first_child
+        if first == NO_IDX {
+            break
+        }
+        arena_detach(mut doc, NodeId { raw: first })
+    }
+    let mut_e = doc.nodes.at(elem)
+    mut_e.pair_form = !text.is_empty()
+    doc.nodes.set_at(elem, mut_e)
+    if text.is_empty() {
+        return
+    }
+    let tid = doc.owned_texts.alloc(text.clone())
+    let child = doc.nodes.alloc(new_node(doc, .Text, NameId { raw: NO_IDX }, .OwnedDecoded(tid), false))
+    link_child(mut doc, elem, child)
+}
+
+/// Concatenated decoded text of all descendant text nodes.
+pub fn arena_text_content(doc: ArenaDoc, id: NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_arena_text(doc, id, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn collect_arena_text(doc: ArenaDoc, id: NodeId, mut out: std.bytes.Bytes) {
+    let cur = doc.nodes.at(id).first_child
+    while cur != NO_IDX {
+        let cid = NodeId { raw: cur }
+        let n = doc.nodes.at(cid)
+        if n.kind is .Text {
+            out.push_str(textref_decoded(doc, n.text))
+        } else if n.kind is .Element {
+            collect_arena_text(doc, cid, mut out)
+        }
+        cur = n.next_sibling
+    }
+}
+
+/// Import a builder-produced `XmlElem` subtree (small, freshly built) into the
+/// arena under `parent`. Returns the imported element id.
+pub fn arena_import_elem(mut doc: ArenaDoc, parent: NodeId, e: XmlElem) -> NodeId {
+    let nid = intern_owned(mut doc, e.name.clone())
+    let id = doc.nodes.alloc(new_node(doc, .Element, nid, .Empty, false))
+    for a in e.attrs {
+        let anid = intern_owned(mut doc, a.name.clone())
+        let tid = doc.owned_texts.alloc(a.value.clone())
+        let aid = doc.attrs.alloc(ArenaAttr { name: anid, value: .OwnedDecoded(tid), quote: 34u8, next: NO_IDX })
+        link_attr(mut doc, id, aid)
+    }
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                let _ = arena_import_elem(mut doc, id, c.clone())
+            }
+            .Text(t) => {
+                let tid2 = doc.owned_texts.alloc(t.clone())
+                let child = doc.nodes.alloc(new_node(doc, .Text, NameId { raw: NO_IDX }, .OwnedDecoded(tid2), false))
+                link_child(mut doc, id, child)
+            }
+            .Raw(r) => {
+                let tid3 = doc.owned_texts.alloc(r.clone())
+                let child = doc.nodes.alloc(new_node(doc, .Raw, NameId { raw: NO_IDX }, .OwnedRaw(tid3), false))
+                link_child(mut doc, id, child)
+            }
+        }
+    }
+    if parent.raw != NO_IDX {
+        link_child(mut doc, parent, id)
+    }
+    id
+}
+
+/// Convert an arena subtree back to the value DOM (read paths only).
+pub fn arena_to_xml_elem(doc: ArenaDoc, id: NodeId) -> XmlElem {
+    let n = doc.nodes.at(id)
+    let out = XmlElem { name: node_qname_str(doc, id), attrs: Vec.new<XmlAttr>(), children: Vec.new<XmlNode>() }
+    let cur = n.first_attr
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        out.attrs.push(XmlAttr { name: name_qname_str(doc, a.name), value: textref_decoded(doc, a.value) })
+        cur = a.next
+    }
+    let cc = n.first_child
+    while cc != NO_IDX {
+        let cid = NodeId { raw: cc }
+        let cn = doc.nodes.at(cid)
+        if cn.kind is .Element {
+            out.children.push(.Element(arena_to_xml_elem(doc, cid)))
+        } else if cn.kind is .Text {
+            out.children.push(.Text(textref_decoded(doc, cn.text)))
+        } else {
+            out.children.push(.Raw(textref_raw_str(doc, cn.text)))
+        }
+        cc = cn.next_sibling
+    }
+    out
+}
+
+priv fn is_all_space_bytes(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c != 0x20u8 && c != 0x09u8 && c != 0x0Au8 && c != 0x0Du8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_xml_pi(buf: [u8], start: u64, end: u64) -> bool {
+    if end - start < 5u64 {
+        return false
+    }
+    if !(buf[start] == 60u8 && buf[start + 1u64] == 63u8 && buf[start + 2u64] == 120u8 && buf[start + 3u64] == 109u8 && buf[start + 4u64] == 108u8) {
+        return false
+    }
+    if end - start == 5u64 {
+        return true
+    }
+    let c = buf[start + 5u64]
+    c == 32u8 || c == 9u8 || c == 0x0Au8 || c == 0x0Du8 || c == 63u8
+}
+
+/// Parse one XML part into an `ArenaDoc`, taking ownership of `data` (BOM stripped).
+pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { PptxError } {
+    if data.len() > 4294967295u64 {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 4 GiB span limit" }
+    }
+    let src: Vec<u8> = Vec.new<u8>()
+    if data.len() >= 3u64 && data.view_of()[0] == 0xEFu8 && data.view_of()[1] == 0xBBu8 && data.view_of()[2] == 0xBFu8 {
+        src.push_bytes(data.view_of()[3..])
+    } else {
+        src = move data
+    }
+    let est_nodes = src.len() / 16u64 + 16u64
+    let est_attrs = src.len() / 24u64 + 16u64
+    let doc = ArenaDoc {
+        source: move src,
+        nodes: std.arena.Arena.with_capacity<NodeId, ArenaNode>(est_nodes),
+        attrs: std.arena.Arena.with_capacity<AttrId, ArenaAttr>(est_attrs),
+        names: NameTable { entries: std.arena.Arena.with_capacity<NameId, InternedName>(64u64), by_qname: Map.new<Vec<u8>, NameId>() },
+        owned_texts: std.arena.Arena.new<TextId, str>(),
+        root: NodeId { raw: NO_IDX },
+        has_decl: false,
+        decl: .Empty,
+        prolog: Vec.new<TextRef>(),
+        epilog: Vec.new<TextRef>()
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(doc.source.view_of())
+    scanner.finish()
+    let stack: Vec<NodeId> = Vec.new<NodeId>()
+    let root_seen = false
+    loop {
+        let step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: part.clone(), err: e } }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => {
+                        let sp = span_of(token.start, token.end)
+                        if stack.is_empty() && !root_seen {
+                            doc.has_decl = true
+                            doc.decl = .SourceRaw(sp)
+                        } else if stack.is_empty() {
+                            doc.epilog.push(.SourceRaw(sp))
+                        } else {
+                            let parent = stack[stack.len() - 1u64]
+                            let child = doc.nodes.alloc(new_node(doc, .Raw, NameId { raw: NO_IDX }, .SourceRaw(sp), false))
+                            link_child(mut doc, parent, child)
+                        }
+                    }
+                    .Pi => {
+                        let sp = span_of(token.start, token.end)
+                        if starts_with_xml_pi(buf, token.start, token.end) && stack.is_empty() && !root_seen {
+                            doc.has_decl = true
+                            doc.decl = .SourceRaw(sp)
+                        } else if stack.is_empty() {
+                            if root_seen {
+                                doc.epilog.push(.SourceRaw(sp))
+                            } else {
+                                doc.prolog.push(.SourceRaw(sp))
+                            }
+                        } else {
+                            let parent = stack[stack.len() - 1u64]
+                            let child = doc.nodes.alloc(new_node(doc, .Raw, NameId { raw: NO_IDX }, .SourceRaw(sp), false))
+                            link_child(mut doc, parent, child)
+                        }
+                    }
+                    .Comment | .Cdata => {
+                        let sp = span_of(token.start, token.end)
+                        if stack.is_empty() {
+                            if root_seen {
+                                doc.epilog.push(.SourceRaw(sp))
+                            } else {
+                                doc.prolog.push(.SourceRaw(sp))
+                            }
+                        } else {
+                            let parent = stack[stack.len() - 1u64]
+                            let child = doc.nodes.alloc(new_node(doc, .Raw, NameId { raw: NO_IDX }, .SourceRaw(sp), false))
+                            link_child(mut doc, parent, child)
+                        }
+                    }
+                    .StartTag | .EmptyTag => {
+                        let local_off = (token.local_start - token.name_start).to_u16()
+                        let prefix_len = (token.prefix_end - token.name_start).to_u16()
+                        let nid = intern_span(mut doc, buf, token.name_start, token.name_end, local_off, prefix_len)
+                        let is_start = token.kind is .StartTag
+                        let id = doc.nodes.alloc(new_node(doc, .Element, nid, .Empty, is_start))
+                        if stack.is_empty() {
+                            if root_seen {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "multiple root elements" }
+                            }
+                            doc.root = id
+                            root_seen = true
+                        } else {
+                            let parent = stack[stack.len() - 1u64]
+                            link_child(mut doc, parent, id)
+                        }
+                        let it = token.attrs(buf)
+                        loop {
+                            let .Some(a) = it.next(buf) else { break }
+                            let a_local_off = (a.local_start - a.name_start).to_u16()
+                            let a_prefix_len = (a.prefix_end - a.name_start).to_u16()
+                            let anid = intern_span(mut doc, buf, a.name_start, a.name_end, a_local_off, a_prefix_len)
+                            let aid = doc.attrs.alloc(ArenaAttr { name: anid, value: .SourceRaw(span_of(a.value_start, a.value_end)), quote: a.quote, next: NO_IDX })
+                            link_attr(mut doc, id, aid)
+                        }
+                        if is_start {
+                            stack.push(id)
+                        }
+                    }
+                    .EndTag => {
+                        if stack.is_empty() {
+                            fail PptxError.InvalidPart { uri: part.clone(), reason: "unexpected end tag ${std.text.from_utf8_lossy(token.qualified(buf))}" }
+                        }
+                        let top = stack[stack.len() - 1u64]
+                        let _ = stack.try_remove(stack.len() - 1u64)
+                        let top_name = doc.nodes.at(top).name
+                        if !local_bytes_eq(doc, top_name, buf[token.local_start..token.name_end]) {
+                            fail PptxError.InvalidPart { uri: part.clone(), reason: "mismatched end tag ${std.text.from_utf8_lossy(token.qualified(buf))} for ${name_local_str(doc, top_name)}" }
+                        }
+                        let mut_t = doc.nodes.at(top)
+                        mut_t.pair_form = true
+                        doc.nodes.set_at(top, mut_t)
+                    }
+                    .Text => {
+                        if stack.is_empty() {
+                            if !is_all_space_bytes(buf[token.body_start..token.body_end]) {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "character data outside root element" }
+                            }
+                            if token.body_end > token.body_start {
+                                if root_seen {
+                                    doc.epilog.push(.SourceRaw(span_of(token.body_start, token.body_end)))
+                                } else {
+                                    doc.prolog.push(.SourceRaw(span_of(token.body_start, token.body_end)))
+                                }
+                            }
+                        } else {
+                            let parent = stack[stack.len() - 1u64]
+                            let child = doc.nodes.alloc(new_node(doc, .Text, NameId { raw: NO_IDX }, .SourceRaw(span_of(token.body_start, token.body_end)), false))
+                            link_child(mut doc, parent, child)
+                        }
+                    }
+                }
+            }
+            .NeedMore => break
+            .Eof => break
+        }
+    }
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1u64]
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "unclosed element ${node_local_str(doc, top)}" }
+    }
+    if !root_seen {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "no root element" }
+    }
+    doc
+}
+
+/// Parse from borrowed bytes (copies into the owned source buffer).
+pub fn ArenaDoc.parse_part_bytes(data: [u8], part: str) -> ArenaDoc fails { PptxError } {
+    let owned: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    owned.push_bytes(data)
+    ArenaDoc.parse_part(move owned, part.clone())?
+}
+
+priv fn push_textref_raw(doc: ArenaDoc, tr: TextRef, mut out: std.bytes.Bytes) {
+    match tr {
+        .Empty => {}
+        .SourceRaw(sp) => {
+            let s = sp.start.to_u64()
+            out.push_bytes(doc.source.view_of()[s..s + sp.len.to_u64()])
+        }
+        .OwnedRaw(tid) => out.push_str(doc.owned_texts.at(tid)),
+        .OwnedDecoded(tid) => out.push_str(doc.owned_texts.at(tid))
+    }
+}
+
+priv fn push_qname(doc: ArenaDoc, nid: NameId, mut out: std.bytes.Bytes) {
+    let nm = doc.names.entries.at(nid)
+    push_textref_raw(doc, nm.qname, mut out)
+}
+
+priv fn serialize_node(doc: ArenaDoc, id: NodeId, mut out: std.bytes.Bytes) {
+    let n = doc.nodes.at(id)
+    if n.kind is .Text {
+        match n.text {
+            .SourceRaw(sp) => {
+                let s = sp.start.to_u64()
+                out.push_bytes(doc.source.view_of()[s..s + sp.len.to_u64()])
+            }
+            .OwnedDecoded(tid) => xml.escape_text(mut out, doc.owned_texts.at(tid)),
+            .OwnedRaw(tid) => out.push_str(doc.owned_texts.at(tid)),
+            .Empty => {}
+        }
+        return
+    }
+    if n.kind is .Raw {
+        push_textref_raw(doc, n.text, mut out)
+        return
+    }
+    out.push_byte(60u8)
+    push_qname(doc, n.name, mut out)
+    let cur = n.first_attr
+    while cur != NO_IDX {
+        let a = doc.attrs.at(AttrId { raw: cur })
+        out.push_byte(32u8)
+        push_qname(doc, a.name, mut out)
+        out.push_str("=")
+        out.push_byte(a.quote)
+        match a.value {
+            .SourceRaw(sp) => {
+                let s = sp.start.to_u64()
+                out.push_bytes(doc.source.view_of()[s..s + sp.len.to_u64()])
+            }
+            .OwnedDecoded(tid) => xml.escape_attr(mut out, doc.owned_texts.at(tid)),
+            .OwnedRaw(tid) => out.push_str(doc.owned_texts.at(tid)),
+            .Empty => {}
+        }
+        out.push_byte(a.quote)
+        cur = a.next
+    }
+    if n.first_child == NO_IDX && !n.pair_form {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte(62u8)
+    let cc = n.first_child
+    while cc != NO_IDX {
+        let cid = NodeId { raw: cc }
+        let next = doc.nodes.at(cid).next_sibling
+        serialize_node(doc, cid, mut out)
+        cc = next
+    }
+    out.push_str("</")
+    push_qname(doc, n.name, mut out)
+    out.push_byte(62u8)
+}
+
+/// Serialize the arena losslessly: declaration/prolog/epilog and every untouched
+/// span are emitted verbatim from `source`.
+pub fn ArenaDoc.to_bytes(doc: ArenaDoc) -> Vec<u8> {
+    let cap = if doc.source.is_empty() { 1024u64 } else { doc.source.len() + 256u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    if doc.has_decl {
+        match doc.decl {
+            .Empty => out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"),
+            _ => push_textref_raw(doc, doc.decl, mut out)
+        }
+    }
+    for r in doc.prolog {
+        push_textref_raw(doc, r, mut out)
+    }
+    if doc.root.raw != NO_IDX {
+        serialize_node(doc, doc.root, mut out)
+    }
+    for r in doc.epilog {
+        push_textref_raw(doc, r, mut out)
+    }
+    out.into_vec()
+}

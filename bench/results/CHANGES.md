@@ -55,3 +55,8 @@ Method: **before** = v0.1 library (origin/main `784331f`) measured on this machi
 - **F Arena DOM**: still not done as an arena; the round-2 direct writer bypasses DOM cloning for the create path instead (retained DOM remains for editing APIs). Remaining create cost is per-part deflate + rels serialization.
 
 Competitor tables (blood vs python-pptx, pptxgenjs, Apache POI on identical decks): `bench/results/v0.2.md`.
+
+## Arena edit path (docs/PLAN-arena.md, post-v0.2)
+
+- **Arena DOM**: `src/xml_arena.blood` — per-part `ArenaDoc` (std.arena pools, interned names, source spans, copy-on-write texts). Slide edits, `replace_text_in`, `presentation.xml` and content-types ops run on it in place; dirty arenas are serialized and dropped at flush; bulk replace drops each uncached slide after writing it. `bppt replace-text` now uses `open_streaming`.
+- **Bench**: new `replace_text_all` op (blood/python-pptx/Apache POI; pptxgenjs N/A write-only). Baseline (`arena-baseline.*`) reproduces the plan's §1 numbers almost exactly. After (`arena-v0.2.*`): text_heavy_100 replace_text_all 241.2 → 31.7 ms (7.6x, allocs 3.12M/471.2MiB/2.77M copies → 191K/33.4MiB/32); std_1000 replace 154.9 → 59.5 ms; mem_budget_1000x400mb replace_text_all 1445.9 ms / 826.3 MB → 549.8 ms / 19.3 MB. See `bench/results/arena.md` for the full table and target assessment.

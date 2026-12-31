@@ -346,12 +346,16 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
                 prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
                 let mrid = prs.pres_rels_add(REL_NOTES_MASTER.clone(), relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))?
-                if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
+                if arena_find_child(prs.pres_doc, prs.pres_doc.root, "notesMasterIdLst").is_none() {
                     let lst = XmlElem.new("p:notesMasterIdLst")
                     let mid = XmlElem.new("p:notesMasterId")
                     mid.set_attr("r:id", mrid.clone())
                     lst.append_elem(mid)
-                    prs.pres_doc.root = prs.pres_doc.root.with_child_inserted_after("sldMasterIdLst", lst)
+                    let lst_id = arena_import_elem(mut prs.pres_doc, prs.pres_doc.root, lst)
+                    match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldMasterIdLst") {
+                        .Some(master_lst) => arena_insert_after(mut prs.pres_doc, master_lst, lst_id),
+                        .None => {}
+                    }
                     prs.pres_dirty = true
                 }
             }

@@ -28,14 +28,14 @@ sys.path.insert(0, HERE)
 from gen_decks import DECKS, CREATE_PARAMS  # noqa: E402
 
 TOOLS = ["blood-pptx", "python-pptx", "pptxgenjs", "apache-poi"]
-OPS = ["open", "extract_text", "edit_one_run", "save", "create", "preview_1"]
+OPS = ["open", "extract_text", "edit_one_run", "save", "create", "preview_1", "replace_text_all"]
 
 # Which ops each tool can perform (unsupported cells are reported, never faked).
 SUPPORTED = {
     "blood-pptx": set(OPS),
-    "python-pptx": {"open", "extract_text", "edit_one_run", "save", "create"},
+    "python-pptx": {"open", "extract_text", "edit_one_run", "save", "create", "replace_text_all"},
     "pptxgenjs": {"create"},
-    "apache-poi": {"open", "extract_text", "edit_one_run", "save", "create", "preview_1"},
+    "apache-poi": {"open", "extract_text", "edit_one_run", "save", "create", "preview_1", "replace_text_all"},
 }
 NA_REASON = {
     ("python-pptx", "preview_1"): "python-pptx has no renderer",
@@ -44,6 +44,7 @@ NA_REASON = {
     ("pptxgenjs", "edit_one_run"): "pptxgenjs is write-only",
     ("pptxgenjs", "save"): "pptxgenjs is write-only",
     ("pptxgenjs", "preview_1"): "pptxgenjs has no renderer",
+    ("pptxgenjs", "replace_text_all"): "pptxgenjs is write-only",
 }
 
 
@@ -119,11 +120,13 @@ def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, create_
             return [bppt, "gen-create", out_path] + params
         if op == "preview_1":
             return [bppt, "preview", deck_path, "--slide", "1", "--out", png_path, "--width", "1280"]
+        if op == "replace_text_all":
+            return [bppt, "replace-text", deck_path, "--find", "slide", "--replace", "deck", "--out", out_path]
     if tool == "python-pptx":
         script = os.path.join(HERE, "adapters", "python_pptx_bench.py")
         py = sys.executable
         create_extra = params[2:] if len(params) > 2 else []
-        mapping = {"open": "open", "extract_text": "extract", "edit_one_run": "edit1", "save": "save", "create": "create"}
+        mapping = {"open": "open", "extract_text": "extract", "edit_one_run": "edit1", "save": "save", "create": "create", "replace_text_all": "replace_all"}
         if op == "create":
             return [py, script, "create", deck_path, out_path, n_slides] + create_extra
         return [py, script, mapping[op], deck_path, out_path]
@@ -131,9 +134,9 @@ def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, create_
         script = os.path.join(HERE, "adapters", "pptxgenjs_bench.mjs")
         return ["node", script, out_path, n_slides]
     if tool == "apache-poi":
-        mapping = {"open": "open", "extract_text": "extract", "edit_one_run": "edit1", "save": "save", "create": "create", "preview_1": "preview1"}
+        mapping = {"open": "open", "extract_text": "extract", "edit_one_run": "edit1", "save": "save", "create": "create", "preview_1": "preview1", "replace_text_all": "replace_all"}
         create_extra = params[2:] if len(params) > 2 else []
-        argv = ["java", "-cp", poi_cp, "PoiBench", mapping[op], deck_path, out_path if op in ("save", "create") else png_path, n_slides] + create_extra
+        argv = ["java", "-cp", poi_cp, "PoiBench", mapping[op], deck_path, out_path if op in ("save", "create", "replace_text_all") else png_path, n_slides] + create_extra
         return argv
     raise ValueError(tool)
 
@@ -241,7 +244,7 @@ def main():
                     smoke_ok = True
                     smoke_note = ""
                     if ok:
-                        if op in ("save", "create"):
+                        if op in ("save", "create", "replace_text_all"):
                             output_bytes = os.path.getsize(out_path) if os.path.exists(out_path) else 0
                             got = slide_count_of(out_path)
                             want = expected_slides

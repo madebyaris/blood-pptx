@@ -151,6 +151,36 @@ public class PoiBench {
                         ss.write(os);
                     }
                 }
+            } else if (op.equals("replace_all")) {
+                for (XSLFSlide slide : ss.getSlides()) {
+                    for (XSLFShape shape : slide.getShapes()) {
+                        java.util.List<XSLFTextShape> tfs = new java.util.ArrayList<>();
+                        if (shape instanceof XSLFTextShape) tfs.add((XSLFTextShape) shape);
+                        if (shape instanceof XSLFTable) {
+                            XSLFTable tbl = (XSLFTable) shape;
+                            for (int r = 0; r < tbl.getNumberOfRows(); r++)
+                                for (int c = 0; c < tbl.getNumberOfColumns(); c++)
+                                    tfs.add(tbl.getCell(r, c));
+                        }
+                        for (XSLFTextShape tf : tfs) {
+                            for (XSLFTextParagraph p : tf.getTextParagraphs()) {
+                                StringBuilder full = new StringBuilder();
+                                for (XSLFTextRun run : p.getTextRuns()) full.append(run.getRawText());
+                                if (full.toString().contains("slide")) {
+                                    String replaced = full.toString().replace("slide", "deck");
+                                    boolean first = true;
+                                    for (XSLFTextRun run : p.getTextRuns()) {
+                                        run.setText(first ? replaced : "");
+                                        first = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                try (OutputStream os = new FileOutputStream(out)) {
+                    ss.write(os);
+                }
             } else if (op.equals("preview1")) {
                 XSLFSlide slide = ss.getSlides().get(0);
                 BufferedImage img = new BufferedImage(1280, 720, BufferedImage.TYPE_INT_ARGB);

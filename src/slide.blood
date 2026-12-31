@@ -13,26 +13,144 @@ priv fn slide_uri(prs: Presentation, index: u64) -> str fails { PptxError } {
     prs.slides[index].uri.clone()
 }
 
-priv fn slide_doc(prs: Presentation, index: u64) -> XmlDoc fails { PptxError } {
+priv fn slide_doc(prs: Presentation, index: u64) -> ArenaDoc fails { PptxError } {
     if index >= prs.slides.len() {
         fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
     }
     match prs.slides[index].doc.clone() {
-        .Some(doc) => doc,
+        .Some(d) => d,
         .None => {
-            // Lazy parse: inflate + parse this slide only on first access.
             let uri = prs.slides[index].uri.clone()
             match opc_get(prs.archive, uri.clone())? {
-                .Some(bytes) => XmlDoc.parse_part(bytes.view_of(), uri.clone())?,
-                .None => fail PptxError.MissingPart { uri: uri.clone() },
+                .Some(bytes) => ArenaDoc.parse_part(bytes, uri.clone())?,
+                .None => fail PptxError.MissingPart { uri: uri.clone() }
             }
         }
     }
 }
 
-priv fn commit_slide(mut prs: Presentation, index: u64, move doc: XmlDoc) {
+priv fn take_slide_doc(mut prs: Presentation, index: u64) -> ArenaDoc fails { PptxError } {
+    if index >= prs.slides.len() {
+        fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
+    }
+    let taken = std.mem.replace(mut prs.slides[index].doc, .None)
+    match taken {
+        .Some(d) => d,
+        .None => {
+            let uri = prs.slides[index].uri.clone()
+            match opc_get(prs.archive, uri.clone())? {
+                .Some(bytes) => ArenaDoc.parse_part(bytes, uri.clone())?,
+                .None => fail PptxError.MissingPart { uri: uri.clone() }
+            }
+        }
+    }
+}
+
+priv fn put_slide_doc(mut prs: Presentation, index: u64, move doc: ArenaDoc) {
     prs.slides[index].doc = .Some(doc)
     prs.slides[index].dirty = true
+}
+
+priv fn restore_slide_doc(mut prs: Presentation, index: u64, move doc: ArenaDoc) {
+    prs.slides[index].doc = .Some(doc)
+}
+
+priv fn arena_sp_tree_id(doc: ArenaDoc) -> Option<NodeId> {
+    match arena_find_child(doc, doc.root, "cSld") {
+        .Some(cs) => arena_find_child(doc, cs, "spTree"),
+        .None => .None
+    }
+}
+
+priv fn ensure_sp_tree(mut doc: ArenaDoc) -> NodeId {
+    match arena_sp_tree_id(doc) {
+        .Some(t) => t,
+        .None => {
+            let (nv, grp) = grp_header_elems()
+            let tree = XmlElem.new("p:spTree")
+            tree.append_elem(nv)
+            tree.append_elem(grp)
+            match arena_find_child(doc, doc.root, "cSld") {
+                .Some(cs) => arena_import_elem(mut doc, cs, tree),
+                .None => {
+                    let csld = XmlElem.new("p:cSld")
+                    csld.append_elem(tree)
+                    let cs_id = arena_import_elem(mut doc, doc.root, csld)
+                    arena_find_child(doc, cs_id, "spTree") ?? cs_id
+                }
+            }
+        }
+    }
+}
+
+priv fn shape_id_name_arena(doc: ArenaDoc, node: NodeId) -> (u32, str) {
+    let cur: u32 = doc.nodes.at(node).first_child
+    while cur != NO_IDX {
+        let cid = NodeId { raw: cur }
+        let cn = doc.nodes.at(cid)
+        if cn.kind is .Element && node_local_str(doc, cid).starts_with("nv") {
+            match arena_find_child(doc, cid, "cNvPr") {
+                .Some(pr) => {
+                    let id = parse_i64_or(arena_get_attr(doc, pr, "id") ?? "0", 0).to_u32()
+                    let name = arena_get_attr(doc, pr, "name") ?? ""
+                    return (id, name)
+                }
+                .None => {}
+            }
+        }
+        cur = cn.next_sibling
+    }
+    (0u32, "")
+}
+
+priv fn is_shape_node(doc: ArenaDoc, node: NodeId) -> bool {
+    match node_local_str(doc, node) {
+        "sp" | "pic" | "graphicFrame" | "grpSp" | "cxnSp" | "contentPart" => true,
+        _ => false
+    }
+}
+
+priv fn find_shape_node(doc: ArenaDoc, node: NodeId, sid: u32) -> Option<NodeId> {
+    if is_shape_node(doc, node) {
+        let (id, _n) = shape_id_name_arena(doc, node)
+        if id == sid {
+            return .Some(node)
+        }
+    }
+    let cur: u32 = doc.nodes.at(node).first_child
+    while cur != NO_IDX {
+        let cid = NodeId { raw: cur }
+        let cn = doc.nodes.at(cid)
+        if cn.kind is .Element {
+            match find_shape_node(doc, cid, sid) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        }
+        cur = cn.next_sibling
+    }
+    .None
+}
+
+priv fn max_shape_id_arena(doc: ArenaDoc, node: NodeId) -> u32 {
+    let best: u32 = 1u32
+    let cur: u32 = doc.nodes.at(node).first_child
+    while cur != NO_IDX {
+        let cid = NodeId { raw: cur }
+        let cn = doc.nodes.at(cid)
+        if cn.kind is .Element && is_shape_node(doc, cid) {
+            let (id, _n) = shape_id_name_arena(doc, cid)
+            if id > best {
+                best = id
+            }
+            let sub = max_shape_id_arena(doc, cid)
+            if sub > best {
+                best = sub
+            }
+        }
+        cur = cn.next_sibling
+    }
+    best
 }
 
 priv fn grp_header_elems() -> (XmlElem, XmlElem) {
@@ -87,23 +205,6 @@ pub fn slide_sp_tree(doc: XmlDoc) -> XmlElem {
     }
 }
 
-pub fn with_slide_sp_tree(doc: XmlDoc, tree: XmlElem) -> XmlDoc {
-    let cs = match doc.root.find("cSld") {
-        .Some(c) => c.with_child_replaced("spTree", tree.clone()),
-        .None => {
-            let c = XmlElem.new("p:cSld")
-            c.append_elem(tree.clone())
-            c
-        }
-    }
-    let root = doc.root.with_child_replaced("cSld", cs.clone())
-    XmlDoc { root: move root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-}
-
-priv fn append_shape_to_tree(tree: XmlElem, shape: XmlElem) -> XmlElem {
-    tree.with_child_appended(shape.clone())
-}
-
 @derive(Copy, Eq)
 priv enum ShapeEdit {
     SetText
@@ -113,122 +214,125 @@ priv enum ShapeEdit {
     Remove
 }
 
-priv fn edit_shape_in_elem(e: XmlElem, sid: u32, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> Option<XmlElem> {
-    let local = qn_local(e.name.clone())
-    if is_shape_elem(e.clone()) {
-        let (id, _name) = shape_id_name(e.clone())
-        if id == sid {
-            if edit is .Remove {
-                return .None
-            }
-            if local == "grpSp" {
-                return .Some(e.clone())
-            }
-            return .Some(apply_edit(e.clone(), edit, tf.clone(), fill, line, rect))
-        }
-    }
-    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
-    for chr in e.children {
-        match chr {
-            .Element(c) => {
-                match edit_shape_in_elem(c.clone(), sid, edit, tf.clone(), fill, line, rect.clone()) {
-                    .Some(new_c) => out.children.push(.Element(new_c)),
-                    .None => {}
-                }
-            }
-            .Text(t) => out.children.push(.Text(t.clone())),
-            .Raw(r) => out.children.push(.Raw(r.clone()))
-        }
-    }
-    .Some(out)
-}
-
-priv fn apply_edit(e: XmlElem, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> XmlElem {
+priv fn apply_edit_arena(mut doc: ArenaDoc, shape: NodeId, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) {
     match edit {
         .SetText => {
-            let local = qn_local(e.name.clone())
-            if local != "sp" {
-                return e.clone()
+            if !node_named(doc, shape, "sp") {
+                return
             }
             let tx = build_txbody(tf.clone())
-            if e.find("txBody").is_some() {
-                e.with_child_replaced("txBody", tx)
-            } else {
-                e.with_child_appended(tx)
+            let new_id = arena_import_elem(mut doc, shape, tx)
+            match arena_find_child(doc, shape, "txBody") {
+                .Some(old_tx) => {
+                    if old_tx.raw != new_id.raw {
+                        arena_replace_child(mut doc, old_tx, new_id)
+                    }
+                }
+                .None => {}
             }
         }
         .SetFill => {
-            match e.find("spPr") {
+            match arena_find_child(doc, shape, "spPr") {
                 .Some(sp_pr) => {
-                    let cleaned = sp_pr.with_children_removed(["solidFill", "noFill", "gradFill", "blipFill", "pattFill", "grpFill"])
+                    let sp_pr_xml = arena_to_xml_elem(doc, sp_pr)
+                    let cleaned = sp_pr_xml.with_children_removed(["solidFill", "noFill", "gradFill", "blipFill", "pattFill", "grpFill"])
                     let new_pr = match build_fill(fill) {
                         .Some(f) => cleaned.with_child_inserted_after("prstGeom", f),
                         .None => cleaned
                     }
-                    e.with_child_replaced("spPr", new_pr)
+                    let new_id = arena_import_elem(mut doc, shape, new_pr)
+                    arena_replace_child(mut doc, sp_pr, new_id)
                 }
-                .None => e.clone()
+                .None => {}
             }
         }
         .SetLine => {
-            match e.find("spPr") {
+            match arena_find_child(doc, shape, "spPr") {
                 .Some(sp_pr) => {
-                    let cleaned = sp_pr.with_children_removed(["ln"])
+                    let sp_pr_xml = arena_to_xml_elem(doc, sp_pr)
+                    let cleaned = sp_pr_xml.with_children_removed(["ln"])
                     let new_pr = match build_line(line) {
                         .Some(l) => cleaned.with_child_appended(l),
                         .None => cleaned
                     }
-                    e.with_child_replaced("spPr", new_pr)
+                    let new_id = arena_import_elem(mut doc, shape, new_pr)
+                    arena_replace_child(mut doc, sp_pr, new_id)
                 }
-                .None => e.clone()
+                .None => {}
             }
         }
         .SetRect => {
-            let local = qn_local(e.name.clone())
-            if local == "graphicFrame" {
-                let old_xfrm_name = match e.find("xfrm") {
-                    .Some(x) => x.name.clone(),
+            if node_named(doc, shape, "graphicFrame") {
+                let xf_name = match arena_find_child(doc, shape, "xfrm") {
+                    .Some(x) => node_qname_str(doc, x),
                     .None => "p:xfrm"
                 }
                 let xf = build_xfrm(rect.clone(), false, false)
-                xf.name = old_xfrm_name
-                if e.find("xfrm").is_some() {
-                    e.with_child_replaced("xfrm", xf)
-                } else {
-                    e.with_child_inserted_after("nvGraphicFramePr", xf)
+                xf.name = xf_name
+                let new_id = arena_import_elem(mut doc, shape, xf)
+                match arena_find_child(doc, shape, "xfrm") {
+                    .Some(old_xf) => {
+                        if old_xf.raw != new_id.raw {
+                            arena_replace_child(mut doc, old_xf, new_id)
+                        }
+                    }
+                    .None => {
+                        match arena_find_child(doc, shape, "nvGraphicFramePr") {
+                            .Some(nv) => arena_insert_after(mut doc, nv, new_id),
+                            .None => {}
+                        }
+                    }
                 }
             } else {
-                match e.find("spPr") {
+                match arena_find_child(doc, shape, "spPr") {
                     .Some(sp_pr) => {
                         let xf = build_xfrm(rect.clone(), false, false)
-                        let new_pr = if sp_pr.find("xfrm").is_some() {
-                            sp_pr.with_child_replaced("xfrm", xf)
-                        } else {
-                            sp_pr.with_child_inserted_before("prstGeom", xf)
+                        let new_id = arena_import_elem(mut doc, sp_pr, xf)
+                        match arena_find_child(doc, sp_pr, "xfrm") {
+                            .Some(old_xf) => {
+                                if old_xf.raw != new_id.raw {
+                                    arena_replace_child(mut doc, old_xf, new_id)
+                                }
+                            }
+                            .None => {
+                                match arena_find_child(doc, sp_pr, "prstGeom") {
+                                    .Some(geom) => arena_insert_before(mut doc, geom, new_id),
+                                    .None => {}
+                                }
+                            }
                         }
-                        e.with_child_replaced("spPr", new_pr)
                     }
-                    .None => e.clone()
+                    .None => {}
                 }
             }
         }
-        .Remove => e.clone()
+        .Remove => {}
     }
 }
 
 priv fn do_edit(slide: Slide, mut prs: Presentation, sid: u32, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> bool fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    if find_shape_elem(tree.clone(), sid).is_none() {
-        return false
-    }
-    match edit_shape_in_elem(tree, sid, edit, tf.clone(), fill, line, rect.clone()) {
-        .Some(new_tree) => {
-            commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, new_tree))
-            true
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = match arena_sp_tree_id(doc) {
+        .Some(t) => t,
+        .None => {
+            restore_slide_doc(mut prs, slide.index, move doc)
+            return false
         }
-        .None => false
     }
+    let shape = match find_shape_node(doc, tree, sid) {
+        .Some(n) => n,
+        .None => {
+            restore_slide_doc(mut prs, slide.index, move doc)
+            return false
+        }
+    }
+    if edit is .Remove {
+        arena_detach(mut doc, shape)
+    } else if !node_named(doc, shape, "grpSp") {
+        apply_edit_arena(mut doc, shape, edit, tf.clone(), fill, line, rect.clone())
+    }
+    put_slide_doc(mut prs, slide.index, move doc)
+    true
 }
 
 priv fn no_rect() -> Rect {
@@ -239,45 +343,47 @@ pub fn Slide.shapes(slide: Slide, prs: Presentation) -> Vec<Shape> fails { PptxE
     let doc = slide_doc(prs, slide.index)?
     let uri = slide_uri(prs, slide.index)?
     let rels = opc_load_rels(prs.archive, uri.clone())?
-    let tree = slide_sp_tree(doc.clone())
     let out: Vec<Shape> = Vec.new<Shape>()
-    for chr in tree.children {
-        match chr {
-            .Element(c) => {
-                if is_shape_elem(c.clone()) {
-                    out.push(parse_shape(c.clone(), rels.view_of(), uri.clone(), prs.archive)?)
+    match arena_sp_tree_id(doc) {
+        .Some(tree) => {
+            for child in arena_children(doc, tree) {
+                if doc.nodes.at(child).kind is .Element && is_shape_node(doc, child) {
+                    out.push(parse_shape(arena_to_xml_elem(doc, child), rels.view_of(), uri.clone(), prs.archive)?)
                 }
             }
-            _ => {}
         }
+        .None => {}
     }
     out
 }
 
 pub fn Slide.add_textbox(slide: Slide, mut prs: Presentation, rect: Rect) -> u64 fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let shape = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect.clone(), Fill.None, LineStyle {}, empty_text_frame())
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
 pub fn Slide.add_autoshape(slide: Slide, mut prs: Presentation, preset: PresetGeometry, rect: Rect) -> u64 fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let shape = build_autoshape(sid, default_shape_name("Shape", sid), preset.clone(), rect.clone(), Fill.Inherited, LineStyle {}, empty_text_frame())
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
 pub fn Slide.add_connector(slide: Slide, mut prs: Presentation, kind: ConnectorKind, rect: Rect) -> u64 fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let shape = build_connector_shape(sid, default_shape_name("Connector", sid), kind.clone(), rect.clone(), LineStyle { color: .Some(RgbColor { r: 0, g: 0, b: 0 }), width: Emu { raw: 12_700 }, dashed: false })
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
@@ -301,11 +407,12 @@ pub fn Slide.add_picture(slide: Slide, mut prs: Presentation, img: [u8], rect_in
     let rels = opc_load_rels(prs.archive, uri.clone())?
     let rid = rels_add(mut rels, REL_IMAGE, relative_target(uri.clone(), media_uri.clone()))
     opc_save_rels(mut prs.archive, uri.clone(), rels.view_of())?
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let shape = build_picture_shape(sid, "Picture $sid", rect.clone(), rid.clone(), .None)
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
@@ -313,12 +420,13 @@ pub fn Slide.add_table(slide: Slide, mut prs: Presentation, rows: u64, cols: u64
     if rows == 0u64 || cols == 0u64 {
         fail PptxError.InvalidArgument { message: "table needs at least one row and column" }
     }
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let tbl = empty_table(rows, cols, rect.clone())
     let shape = build_graphic_frame(sid, "Table $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/table", build_table(tbl))
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
@@ -343,11 +451,12 @@ pub fn Slide.add_chart(slide: Slide, mut prs: Presentation, kind: ChartKind, dat
     let chart_elem = XmlElem.new("c:chart")
     chart_elem.set_attr("xmlns:c", "http://schemas.openxmlformats.org/drawingml/2006/chart")
     chart_elem.set_attr("r:id", rid.clone())
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    let sid = next_shape_id(tree.clone())
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = ensure_sp_tree(mut doc)
+    let sid = max_shape_id_arena(doc, tree) + 1u32
     let shape = build_graphic_frame(sid, "Chart $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/chart", chart_elem)
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, append_shape_to_tree(tree, shape)))
+    let _ = arena_import_elem(mut doc, tree, shape)
+    put_slide_doc(mut prs, slide.index, move doc)
     sid.to_u64()
 }
 
@@ -371,31 +480,14 @@ pub fn Slide.remove_shape(slide: Slide, mut prs: Presentation, shape_id: u32) ->
     do_edit(slide, mut prs, shape_id, ShapeEdit.Remove, empty_text_frame(), Fill.Inherited, LineStyle {}, no_rect())?
 }
 
-priv fn find_shape_elem(e: XmlElem, sid: u32) -> Option<XmlElem> {
-    if is_shape_elem(e.clone()) {
-        let (id, _n) = shape_id_name(e.clone())
-        if id == sid {
-            return .Some(e.clone())
-        }
-    }
-    for chr in e.children {
-        match chr {
-            .Element(c) => match find_shape_elem(c.clone(), sid) {
-                .Some(found) => return .Some(found),
-                .None => {}
-            }
-            _ => {}
-        }
-    }
-    .None
-}
-
 pub fn Slide.shape_text(slide: Slide, prs: Presentation, shape_id: u32) -> Option<TextFrame> fails { PptxError } {
     let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    match find_shape_elem(tree.clone(), shape_id) {
-        .Some(e) => match e.find("txBody") {
-            .Some(tx) => .Some(parse_txbody(tx.clone())),
+    match arena_sp_tree_id(doc) {
+        .Some(tree) => match find_shape_node(doc, tree, shape_id) {
+            .Some(e) => match arena_find_child(doc, e, "txBody") {
+                .Some(tx) => .Some(parse_txbody(arena_to_xml_elem(doc, tx))),
+                .None => .None
+            }
             .None => .None
         }
         .None => .None
@@ -427,9 +519,29 @@ priv fn bg_color_in(doc: XmlDoc) -> Option<RgbColor> {
     }
 }
 
+priv fn bg_color_in_arena(doc: ArenaDoc) -> Option<RgbColor> {
+    match arena_find_child(doc, doc.root, "cSld") {
+        .Some(cs) => match arena_find_child(doc, cs, "bg") {
+            .Some(bg) => {
+                for child in arena_children(doc, bg) {
+                    if doc.nodes.at(child).kind is .Element && node_named(doc, child, "solidFill") {
+                        match solid_fill_color(arena_to_xml_elem(doc, child)) {
+                            .Some((col, _a)) => return .Some(col),
+                            .None => {}
+                        }
+                    }
+                }
+                .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
 pub fn Slide.background_color(slide: Slide, prs: Presentation) -> Option<RgbColor> fails { PptxError } {
     let doc = slide_doc(prs, slide.index)?
-    match bg_color_in(doc.clone()) {
+    match bg_color_in_arena(doc) {
         .Some(c) => return .Some(c),
         .None => {}
     }
@@ -468,10 +580,18 @@ pub fn Slide.background_color(slide: Slide, prs: Presentation) -> Option<RgbColo
 }
 
 pub fn Slide.set_background_color(slide: Slide, mut prs: Presentation, color: RgbColor) -> () fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let cs = match doc.root.find("cSld") {
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let cs = match arena_find_child(doc, doc.root, "cSld") {
         .Some(c) => c,
-        .None => fail PptxError.InvalidPart { uri: slide_uri(prs, slide.index)?, reason: "slide has no cSld" }
+        .None => {
+            let uri = slide_uri(prs, slide.index)?
+            restore_slide_doc(mut prs, slide.index, move doc)
+            fail PptxError.InvalidPart { uri, reason: "slide has no cSld" }
+        }
+    }
+    match arena_find_child(doc, cs, "bg") {
+        .Some(old_bg) => arena_detach(mut doc, old_bg),
+        .None => {}
     }
     let bg = XmlElem.new("p:bg")
     let fill = XmlElem.new("a:solidFill")
@@ -479,11 +599,12 @@ pub fn Slide.set_background_color(slide: Slide, mut prs: Presentation, color: Rg
     clr.set_attr("val", RgbColor.to_hex(color.clone()))
     fill.append_elem(clr)
     bg.append_elem(fill)
-    let cleaned = cs.with_children_removed(["bg"])
-    let new_cs = cleaned.with_child_inserted_before("spTree", bg)
-    let root = doc.root.with_child_replaced("cSld", new_cs)
-    let new_doc = XmlDoc { root: move root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-    commit_slide(mut prs, slide.index, new_doc)
+    let bg_id = arena_import_elem(mut doc, cs, bg)
+    match arena_find_child(doc, cs, "spTree") {
+        .Some(tree) => arena_insert_before(mut doc, tree, bg_id),
+        .None => {}
+    }
+    put_slide_doc(mut prs, slide.index, move doc)
 }
 
 priv fn notes_uri_for(prs: Presentation, slide_uri_str: str) -> Option<str> fails { PptxError } {
@@ -614,12 +735,16 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
                 prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
                 let mrid = prs.pres_rels_add(REL_NOTES_MASTER.clone(), relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))?
-                if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
+                if arena_find_child(prs.pres_doc, prs.pres_doc.root, "notesMasterIdLst").is_none() {
                     let lst = XmlElem.new("p:notesMasterIdLst")
                     let mid = XmlElem.new("p:notesMasterId")
                     mid.set_attr("r:id", mrid.clone())
                     lst.append_elem(mid)
-                    prs.pres_doc.root = prs.pres_doc.root.with_child_inserted_after("sldMasterIdLst", lst)
+                    let lst_id = arena_import_elem(mut prs.pres_doc, prs.pres_doc.root, lst)
+                    match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldMasterIdLst") {
+                        .Some(master_lst) => arena_insert_after(mut prs.pres_doc, master_lst, lst_id),
+                        .None => {}
+                    }
                     prs.pres_dirty = true
                 }
             }
@@ -642,39 +767,36 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
     }
 }
 
-priv fn set_table_in_elem(e: XmlElem, sid: u32, table: Table) -> XmlElem {
-    let local = qn_local(e.name.clone())
-    if local == "graphicFrame" {
-        let (id, _n) = shape_id_name(e.clone())
-        if id == sid {
-            let new_tbl = build_table(table.clone())
-            return e.with_child_replaced("graphic", {
-                let g = XmlElem.new("a:graphic")
-                let gd = XmlElem.new("a:graphicData")
-                gd.set_attr("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")
-                gd.append_elem(new_tbl)
-                g.append_elem(gd)
-                g
-            })
-        }
-    }
-    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
-    for chr in e.children {
-        match chr {
-            .Element(c) => out.children.push(.Element(set_table_in_elem(c.clone(), sid, table.clone()))),
-            .Text(tt) => out.children.push(.Text(tt.clone())),
-            .Raw(r) => out.children.push(.Raw(r.clone()))
-        }
-    }
-    out
-}
-
 /// Replace the whole table of a table shape (e.g. after editing `Table` values).
 pub fn Slide.set_shape_table(slide: Slide, mut prs: Presentation, shape_id: u32, table: Table) -> () fails { PptxError } {
-    let doc = slide_doc(prs, slide.index)?
-    let tree = slide_sp_tree(doc.clone())
-    if find_shape_elem(tree.clone(), shape_id).is_none() {
-        fail PptxError.InvalidArgument { message: "shape $shape_id not found" }
+    let doc = take_slide_doc(mut prs, slide.index)?
+    let tree = match arena_sp_tree_id(doc) {
+        .Some(t) => t,
+        .None => {
+            restore_slide_doc(mut prs, slide.index, move doc)
+            fail PptxError.InvalidArgument { message: "shape $shape_id not found" }
+        }
     }
-    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc, set_table_in_elem(tree, shape_id, table.clone())))
+    let shape = match find_shape_node(doc, tree, shape_id) {
+        .Some(n) => n,
+        .None => {
+            restore_slide_doc(mut prs, slide.index, move doc)
+            fail PptxError.InvalidArgument { message: "shape $shape_id not found" }
+        }
+    }
+    let graphic = XmlElem.new("a:graphic")
+    let gd = XmlElem.new("a:graphicData")
+    gd.set_attr("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")
+    gd.append_elem(build_table(table.clone()))
+    graphic.append_elem(gd)
+    let new_id = arena_import_elem(mut doc, shape, graphic)
+    match arena_find_child(doc, shape, "graphic") {
+        .Some(old_g) => {
+            if old_g.raw != new_id.raw {
+                arena_replace_child(mut doc, old_g, new_id)
+            }
+        }
+        .None => {}
+    }
+    put_slide_doc(mut prs, slide.index, move doc)
 }

@@ -250,80 +250,66 @@ priv fn count_occurrences(haystack: str, needle: str) -> u64 {
     if found.len() == 0u64 { 0u64 } else { found.len() - 1u64 }
 }
 
-priv fn run_text_of(r: XmlElem) -> str {
-    match r.find("t") {
-        .Some(t) => t.text_content(),
-        .None => ""
+priv fn replace_in_paragraph_arena(mut doc: ArenaDoc, p: NodeId, find: str, replace: str, mut count: u64) {
+    let runs: Vec<NodeId> = Vec.new<NodeId>()
+    let cur: u32 = doc.nodes.at(p).first_child
+    while cur != NO_IDX {
+        let cid = NodeId { raw: cur }
+        let cn = doc.nodes.at(cid)
+        if cn.kind is .Element && (node_named(doc, cid, "r") || node_named(doc, cid, "fld")) {
+            runs.push(cid)
+        }
+        cur = cn.next_sibling
     }
-}
-
-priv fn with_run_text(r: XmlElem, text: str) -> XmlElem {
-    let t = XmlElem.new("a:t")
-    if !text.is_empty() {
-        t.append(.Text(text.clone()))
-    }
-    r.with_child_replaced("t", t)
-}
-
-priv fn replace_in_paragraph(p: XmlElem, find: str, replace: str, mut count: u64) -> XmlElem {
     let concat: str = ""
-    for chr in p.children {
-        match chr {
-            .Element(c) => {
-                if c.named("r") || c.named("fld") {
-                    concat.push(run_text_of(c.clone()))
-                }
-            }
-            _ => {}
+    for r in runs {
+        match arena_find_child(doc, r, "t") {
+            .Some(t) => concat.push(arena_text_content(doc, t)),
+            .None => {}
         }
     }
-    if count_occurrences(concat.clone(), find.clone()) == 0u64 {
-        return p.clone()
+    let occ = count_occurrences(concat.clone(), find.clone())
+    if occ == 0u64 {
+        return
     }
     let replaced = concat.replace(find.clone(), replace.clone())
-    let n = count_occurrences(concat.clone(), find.clone())
-    count += n
-    let out = XmlElem { name: p.name.clone(), attrs: p.attrs.clone(), children: Vec.new<XmlNode>() }
-    let done = false
-    for chr in p.children {
-        match chr {
-            .Element(c) => {
-                if c.named("r") || c.named("fld") {
-                    if !done {
-                        out.children.push(.Element(with_run_text(c.clone(), replaced.clone())))
-                        done = true
-                    } else {
-                        out.children.push(.Element(with_run_text(c.clone(), "")))
-                    }
-                } else {
-                    out.children.push(.Element(replace_in_elem(c.clone(), find.clone(), replace.clone(), mut count)))
+    count += occ
+    let first = true
+    for r in runs {
+        let text = if first { replaced.clone() } else { "" }
+        first = false
+        match arena_find_child(doc, r, "t") {
+            .Some(t) => arena_set_element_text(mut doc, t, text.clone()),
+            .None => {
+                let t_elem = XmlElem.new("a:t")
+                if !text.is_empty() {
+                    t_elem.append(.Text(text.clone()))
                 }
+                let _ = arena_import_elem(mut doc, r, t_elem)
             }
-            .Text(t) => out.children.push(.Text(t.clone())),
-            .Raw(r) => out.children.push(.Raw(r.clone()))
         }
     }
-    out
 }
 
-priv fn replace_in_elem(e: XmlElem, find: str, replace: str, mut count: u64) -> XmlElem {
-    if e.named("p") {
-        return replace_in_paragraph(e.clone(), find.clone(), replace.clone(), mut count)
+priv fn replace_in_arena(mut doc: ArenaDoc, node: NodeId, find: str, replace: str, mut count: u64) {
+    if doc.nodes.at(node).kind is .Element && node_named(doc, node, "p") {
+        replace_in_paragraph_arena(mut doc, node, find.clone(), replace.clone(), mut count)
+        return
     }
-    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
-    for chr in e.children {
-        match chr {
-            .Element(c) => out.children.push(.Element(replace_in_elem(c.clone(), find.clone(), replace.clone(), mut count))),
-            .Text(t) => out.children.push(.Text(t.clone())),
-            .Raw(r) => out.children.push(.Raw(r.clone()))
+    for child in arena_children(doc, node) {
+        if doc.nodes.at(child).kind is .Element {
+            replace_in_arena(mut doc, child, find.clone(), replace.clone(), mut count)
         }
     }
-    out
 }
 
 /// Replace `find` with `replace` in slide text (including table cells), preserving
 /// the first run's formatting within each paragraph. Returns the number of
 /// replacements made. Notes slides and chart parts are not touched.
+///
+/// Slides are edited in place on their per-part arena. A slide that was not
+/// already materialized is serialized straight back to the archive and its
+/// arena dropped before moving on, so peak memory stays at one slide's arena.
 pub fn Presentation.replace_text_in(mut prs: Presentation, find: str, replace: str, only_slide: Option<u64>) -> u64 fails { PptxError } {
     if find.is_empty() {
         fail PptxError.InvalidArgument { message: "find text must not be empty" }
@@ -337,12 +323,19 @@ pub fn Presentation.replace_text_in(mut prs: Presentation, find: str, replace: s
         }
         if in_scope {
             let before = count
-            let doc = slide_doc(prs, i)?
-            let new_root = replace_in_elem(doc.root.clone(), find.clone(), replace.clone(), mut count)
+            let was_cached = prs.slides[i].doc.is_some()
+            let doc = take_slide_doc(mut prs, i)?
+            replace_in_arena(mut doc, doc.root, find.clone(), replace.clone(), mut count)
             if count > before {
-                let new_doc = XmlDoc { root: new_root.clone(), has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-                prs.slides[i].doc = .Some(new_doc)
-                prs.slides[i].dirty = true
+                if was_cached {
+                    put_slide_doc(mut prs, i, move doc)
+                } else {
+                    let uri = prs.slides[i].uri.clone()
+                    let bytes = doc.to_bytes()
+                    opc_put(mut prs.archive, uri, bytes.view_of(), zip.Method.Deflated)?
+                }
+            } else if was_cached {
+                restore_slide_doc(mut prs, i, move doc)
             }
         }
         i += 1u64

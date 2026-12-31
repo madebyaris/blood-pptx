@@ -4,7 +4,7 @@ priv struct SlideState {
     uri: str
     // None until the slide XML is first accessed (lazy parse); dirty slides
     // always hold Some (see commit_slide in slide.blood).
-    doc: Option<XmlDoc>
+    doc: Option<ArenaDoc>
     dirty: bool
 }
 
@@ -13,7 +13,7 @@ priv struct SlideState {
 /// API are re-serialized on `to_bytes`/`save`.
 pub struct Presentation {
     priv archive: zip.Archive
-    priv pres_doc: XmlDoc
+    priv pres_doc: ArenaDoc
     priv pres_uri: str
     priv pres_dirty: bool
     priv core_props: CoreProperties
@@ -31,11 +31,11 @@ pub struct Presentation {
     priv pres_rels_cache: Vec<Rel>
     priv pres_rels_ready: bool
     priv pres_rels_dirty: bool
-    priv tpl_slide_cache: Option<XmlDoc>
+    priv tpl_slide_cache: Option<ArenaDoc>
     priv ct_overrides: Map<str, bool>
     priv ct_defaults: Map<str, bool>
     priv ct_ready: bool
-    priv ct_doc_cache: Option<XmlDoc>
+    priv ct_doc_cache: Option<ArenaDoc>
     priv ct_dirty: bool
     priv stream_path: str
     priv stream_media: Map<str, ZipEntryMeta>
@@ -121,7 +121,7 @@ pub fn Presentation.new() -> Presentation {
     let core = CoreProperties {}
     let core_bytes = core.to_bytes()
     let _ = try { opc_put(mut arch, "docProps/core.xml", core_bytes.view_of(), zip.Method.Deflated)? } catch { _ => () }
-    let pres_doc = try { XmlDoc.parse_part(std.bytes.of_str(tpl_presentation_xml(SLIDE_W_16_9, SLIDE_H_16_9)).view_of(), "ppt/presentation.xml")? } catch { _ => XmlDoc { root: XmlElem.new("p:presentation"), has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() } }
+    let pres_doc = try { ArenaDoc.parse_part_bytes(std.bytes.of_str(tpl_presentation_xml(SLIDE_W_16_9, SLIDE_H_16_9)).view_of(), "ppt/presentation.xml")? } catch { _ => arena_doc_with_root("p:presentation") }
     Presentation {
         archive: arch,
         pres_doc,
@@ -178,13 +178,13 @@ pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<
         fail PptxError.MissingPart { uri: pres_uri.clone() }
     }
     let pres_bytes = opc_get(arch, pres_uri.clone())? ?? Vec.new<u8>()
-    let pres_doc = XmlDoc.parse_part(pres_bytes.view_of(), pres_uri.clone())?
+    let pres_doc = ArenaDoc.parse_part(pres_bytes, pres_uri.clone())?
     let slide_w = SLIDE_W_16_9
     let slide_h = SLIDE_H_16_9
-    match pres_doc.root.find("sldSz") {
+    match arena_find_child(pres_doc, pres_doc.root, "sldSz") {
         .Some(sz) => {
-            slide_w = parse_emu(sz.get_attr("cx") ?? "", SLIDE_W_16_9.raw)
-            slide_h = parse_emu(sz.get_attr("cy") ?? "", SLIDE_H_16_9.raw)
+            slide_w = parse_emu(arena_get_attr(pres_doc, sz, "cx") ?? "", SLIDE_W_16_9.raw)
+            slide_h = parse_emu(arena_get_attr(pres_doc, sz, "cy") ?? "", SLIDE_H_16_9.raw)
         }
         .None => {}
     }
@@ -195,27 +195,20 @@ pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<
         present.insert(key, true)
     }
     let slides: Vec<SlideState> = Vec.new<SlideState>()
-    match pres_doc.root.find("sldIdLst") {
+    match arena_find_child(pres_doc, pres_doc.root, "sldIdLst") {
         .Some(lst) => {
-            for chr in lst.children {
-                match chr {
-                    .Element(c) => {
-                        if c.named("sldId") {
-                            let rid = c.get_attr("r:id") ?? ""
-                            match rel_find_by_id(pres_rels.view_of(), rid.clone()) {
-                                .Some(r) => {
-                                    let uri = resolve_target(pres_uri.clone(), r.target.clone())
-                                    if present.lookup(std.text.ascii_lower_str(uri.clone())) is .Some(_) {
-                                        slides.push(SlideState { uri: uri.clone(), doc: .None, dirty: false })
-                                    } else {
-                                        fail PptxError.MissingPart { uri: uri.clone() }
-                                    }
-                                }
-                                .None => fail PptxError.InvalidRelationship { source: pres_uri.clone(), rid: rid.clone() }
-                            }
+            for sid_node in arena_find_children(pres_doc, lst, "sldId") {
+                let rid = arena_get_attr(pres_doc, sid_node, "r:id") ?? ""
+                match rel_find_by_id(pres_rels.view_of(), rid.clone()) {
+                    .Some(r) => {
+                        let uri = resolve_target(pres_uri.clone(), r.target.clone())
+                        if present.lookup(std.text.ascii_lower_str(uri.clone())) is .Some(_) {
+                            slides.push(SlideState { uri: uri.clone(), doc: .None, dirty: false })
+                        } else {
+                            fail PptxError.MissingPart { uri: uri.clone() }
                         }
                     }
-                    _ => {}
+                    .None => fail PptxError.InvalidRelationship { source: pres_uri.clone(), rid: rid.clone() }
                 }
             }
         }
@@ -230,18 +223,11 @@ pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<
     }
     let (c_slide, c_media0, c_chart, c_notes) = compute_part_counters(arch)
     let max_sld_id: u64 = 0u64
-    match pres_doc.root.find("sldIdLst") {
+    match arena_find_child(pres_doc, pres_doc.root, "sldIdLst") {
         .Some(lst) => {
-            for chr in lst.children {
-                match chr {
-                    .Element(c) => {
-                        if c.named("sldId") {
-                            let v = parse_u64_or(c.get_attr("id") ?? "", 0u64)
-                            if v > max_sld_id { max_sld_id = v }
-                        }
-                    }
-                    _ => {}
-                }
+            for sid_node in arena_find_children(pres_doc, lst, "sldId") {
+                let v = parse_u64_or(arena_get_attr(pres_doc, sid_node, "id") ?? "", 0u64)
+                if v > max_sld_id { max_sld_id = v }
             }
         }
         .None => {}
@@ -302,7 +288,8 @@ priv fn flush(mut prs: Presentation) -> () fails { PptxError } {
         prs.pres_rels_dirty = false
     }
     if prs.ct_dirty {
-        match prs.ct_doc_cache.clone() {
+        let taken = std.mem.replace(mut prs.ct_doc_cache, .None)
+        match taken {
             .Some(doc) => {
                 let bytes = doc.to_bytes()
                 opc_put(mut prs.archive, "[Content_Types].xml", bytes.view_of(), zip.Method.Deflated)?
@@ -319,9 +306,10 @@ priv fn flush(mut prs: Presentation) -> () fails { PptxError } {
     let i: u64 = 0u64
     while i < prs.slides.len() {
         if prs.slides[i].dirty {
-            match prs.slides[i].doc.clone() {
+            let uri = prs.slides[i].uri.clone()
+            let taken = std.mem.replace(mut prs.slides[i].doc, .None)
+            match taken {
                 .Some(doc) => {
-                    let uri = prs.slides[i].uri.clone()
                     let bytes = doc.to_bytes()
                     opc_put(mut prs.archive, uri, bytes.view_of(), zip.Method.Deflated)?
                 }
@@ -380,20 +368,22 @@ pub fn Presentation.slide_height(prs: Presentation) -> Emu {
 pub fn Presentation.set_slide_size(mut prs: Presentation, w: Emu, h: Emu) {
     prs.slide_w = w
     prs.slide_h = h
-    match prs.pres_doc.root.find("sldSz") {
+    match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldSz") {
         .Some(sz) => {
-            let new_sz = sz.clone()
-            new_sz.set_attr("cx", emu_str(w))
-            new_sz.set_attr("cy", emu_str(h))
-            new_sz.set_attr("type", if w.raw == 12_192_000 && h.raw == 6_858_000 { "screen16x9" } else if w.raw == 9_144_000 && h.raw == 6_858_000 { "screen4x3" } else { "custom" })
-            prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldSz", new_sz)
+            arena_set_attr(mut prs.pres_doc, sz, "cx", emu_str(w))
+            arena_set_attr(mut prs.pres_doc, sz, "cy", emu_str(h))
+            arena_set_attr(mut prs.pres_doc, sz, "type", if w.raw == 12_192_000 && h.raw == 6_858_000 { "screen16x9" } else if w.raw == 9_144_000 && h.raw == 6_858_000 { "screen4x3" } else { "custom" })
             prs.pres_dirty = true
         }
         .None => {
             let sz = XmlElem.new("p:sldSz")
             sz.set_attr("cx", emu_str(w))
             sz.set_attr("cy", emu_str(h))
-            prs.pres_doc.root = prs.pres_doc.root.with_child_inserted_after("p:sldIdLst", sz)
+            let new_id = arena_import_elem(mut prs.pres_doc, prs.pres_doc.root, sz)
+            match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldIdLst") {
+                .Some(lst) => arena_insert_after(mut prs.pres_doc, lst, new_id),
+                .None => {}
+            }
             prs.pres_dirty = true
         }
     }
@@ -436,33 +426,11 @@ priv fn max_part_number(archive: zip.Archive, prefix: str, suffix: str) -> u64 {
     best
 }
 
-priv fn sld_id_positions(lst: XmlElem) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
-    let i: u64 = 0u64
-    while i < lst.children.len() {
-        match lst.children[i] {
-            .Element(c) => {
-                if c.named("sldId") {
-                    out.push(i)
-                }
-            }
-            _ => {}
-        }
-        i += 1u64
+priv fn sld_id_nodes(prs: Presentation) -> Vec<NodeId> {
+    match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldIdLst") {
+        .Some(lst) => arena_find_children(prs.pres_doc, lst, "sldId"),
+        .None => Vec.new<NodeId>()
     }
-    out
-}
-
-priv fn rebuild_without_child_at(e: XmlElem, pos: u64) -> XmlElem {
-    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
-    let i: u64 = 0u64
-    while i < e.children.len() {
-        if i != pos {
-            out.children.push(e.children[i].clone())
-        }
-        i += 1u64
-    }
-    out
 }
 
 pub fn Presentation.prs_ensure_ct(mut prs: Presentation) -> () fails { PptxError } {
@@ -474,16 +442,15 @@ pub fn Presentation.prs_ensure_ct(mut prs: Presentation) -> () fails { PptxError
     }
 }
 
-priv fn Presentation.prs_ct_doc(mut prs: Presentation) -> XmlDoc fails { PptxError } {
-    // Take the cached [Content_Types] doc out (loading once), returning it
-    // by value; caller stores it back via prs_store_ct_doc.
-    match prs.ct_doc_cache.clone() {
+priv fn Presentation.prs_ct_doc(mut prs: Presentation) -> ArenaDoc fails { PptxError } {
+    let taken = std.mem.replace(mut prs.ct_doc_cache, .None)
+    match taken {
         .Some(doc) => doc,
         .None => ct_load(prs.archive)?,
     }
 }
 
-priv fn Presentation.prs_store_ct_doc(mut prs: Presentation, move doc: XmlDoc, dirty: bool) {
+priv fn Presentation.prs_store_ct_doc(mut prs: Presentation, move doc: ArenaDoc, dirty: bool) {
     prs.ct_doc_cache = .Some(doc)
     if dirty {
         prs.ct_dirty = true
@@ -498,16 +465,12 @@ pub fn Presentation.prs_ensure_override(mut prs: Presentation, uri: str, content
         .None => {}
     }
     prs.ct_overrides.insert(want.clone(), true)
-    // Append to the cached ct doc in memory; serialized once at flush
-    // (previously: parse + append + serialize + deflate per new part).
     let doc = prs.prs_ct_doc()?
     let e = XmlElem.new("Override")
     e.set_attr("PartName", want.clone())
     e.set_attr("ContentType", content_type.clone())
-    let new_root = doc.root.clone()
-    new_root.append_elem(e)
-    let new_doc = XmlDoc { root: new_root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-    prs.prs_store_ct_doc(new_doc, true)
+    let _ = arena_import_elem(mut doc, doc.root, e)
+    prs.prs_store_ct_doc(move doc, true)
 }
 
 pub fn Presentation.prs_ensure_default(mut prs: Presentation, ext: str, mime: str) -> () fails { PptxError } {
@@ -522,10 +485,8 @@ pub fn Presentation.prs_ensure_default(mut prs: Presentation, ext: str, mime: st
     let e = XmlElem.new("Default")
     e.set_attr("Extension", ext.clone())
     e.set_attr("ContentType", mime.clone())
-    let new_root = doc.root.clone()
-    new_root.append_elem(e)
-    let new_doc = XmlDoc { root: new_root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-    prs.prs_store_ct_doc(new_doc, true)
+    let _ = arena_import_elem(mut doc, doc.root, e)
+    prs.prs_store_ct_doc(move doc, true)
 }
 
 pub fn Presentation.pres_rels_load(mut prs: Presentation) -> Vec<Rel> fails { PptxError } {
@@ -590,7 +551,7 @@ pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 f
     let doc = match prs.tpl_slide_cache.clone() {
         .Some(cached) => cached,
         .None => {
-            let parsed = XmlDoc.parse_part(std.bytes.of_str(tpl_slide_xml()).view_of(), uri.clone())?
+            let parsed = ArenaDoc.parse_part_bytes(std.bytes.of_str(tpl_slide_xml()).view_of(), uri.clone())?
             prs.tpl_slide_cache = .Some(parsed.clone())
             parsed
         }
@@ -606,37 +567,22 @@ pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 f
     sld_id.set_attr("id", "${prs.next_sld_id}")
     prs.next_sld_id += 1u64
     sld_id.set_attr("r:id", rid.clone())
-    match prs.pres_doc.root.find("sldIdLst") {
-        .Some(_) => {
-            let root_name: str = prs.pres_doc.root.name.clone()
-            let root_attrs: Vec<blood_pptx.XmlAttr> = prs.pres_doc.root.attrs.clone()
-            let orig_root = std.mem.replace(mut prs.pres_doc.root, XmlElem.new("p:presentation"))
-            let new_children: Vec<XmlNode> = Vec.new<XmlNode>()
-            for chr in move orig_root.children {
-                match chr {
-                    .Element(c) => {
-                        if c.named("sldIdLst") {
-                            let nc = c
-                            nc.children.push(.Element(sld_id.clone()))
-                            new_children.push(.Element(nc))
-                        } else {
-                            new_children.push(.Element(c))
-                        }
-                    }
-                    .Text(t) => new_children.push(.Text(t)),
-                    .Raw(r) => new_children.push(.Raw(r)),
-                }
-            }
-            prs.pres_doc.root = XmlElem { name: root_name, attrs: root_attrs, children: new_children }
+    match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldIdLst") {
+        .Some(lst) => {
+            let _ = arena_import_elem(mut prs.pres_doc, lst, sld_id)
         }
         .None => {
             let lst = XmlElem.new("p:sldIdLst")
             lst.append_elem(sld_id.clone())
-            prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldMasterIdLst", lst)
+            let lst_id = arena_import_elem(mut prs.pres_doc, prs.pres_doc.root, lst)
+            match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldMasterIdLst") {
+                .Some(master_lst) => arena_replace_child(mut prs.pres_doc, master_lst, lst_id),
+                .None => {}
+            }
         }
     }
     prs.pres_dirty = true
-    prs.slides.push(SlideState { uri: uri.clone(), doc: .Some(doc.clone()), dirty: false })
+    prs.slides.push(SlideState { uri: uri.clone(), doc: .None, dirty: false })
     prs.slides.len() - 1u64
 }
 
@@ -645,32 +591,14 @@ pub fn Presentation.remove_slide(mut prs: Presentation, index: u64) -> () fails 
         fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
     }
     let uri = prs.slides[index].uri.clone()
-    match prs.pres_doc.root.find("sldIdLst") {
-        .Some(lst) => {
-            let positions = sld_id_positions(lst.clone())
-            if index < positions.len() {
-                let bad_rid_pos = positions[index]
-                let rid: str = ""
-                match lst.children[bad_rid_pos] {
-                    .Element(c) => rid = c.get_attr("r:id") ?? "",
-                    _ => {}
-                }
-                let new_lst = rebuild_without_child_at(lst.clone(), bad_rid_pos)
-                prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldIdLst", new_lst)
-                prs.pres_rels_retain(rid.clone())?
-            }
-        }
-        .None => {}
+    let nodes = sld_id_nodes(prs)
+    if index < nodes.len() {
+        let bad = nodes[index]
+        let rid = arena_get_attr(prs.pres_doc, bad, "r:id") ?? ""
+        arena_detach(mut prs.pres_doc, bad)
+        prs.pres_rels_retain(rid.clone())?
     }
-    let kept_slides: Vec<SlideState> = Vec.new<SlideState>()
-    let i: u64 = 0u64
-    while i < prs.slides.len() {
-        if i != index {
-            kept_slides.push(prs.slides[i].clone())
-        }
-        i += 1u64
-    }
-    prs.slides = kept_slides
+    let _ = prs.slides.try_remove(index)
     let _ = opc_remove(mut prs.archive, uri.clone())
     let _ = opc_remove(mut prs.archive, rels_path_for(uri.clone()))
     prs.pres_dirty = true
@@ -686,56 +614,24 @@ pub fn Presentation.reorder_slide(mut prs: Presentation, from_index: u64, to_ind
     if from_index == to_index {
         return
     }
-    let moved = prs.slides[from_index].clone()
-    let without: Vec<SlideState> = Vec.new<SlideState>()
-    let si: u64 = 0u64
-    while si < prs.slides.len() {
-        if si != from_index {
-            without.push(prs.slides[si].clone())
-        }
-        si += 1u64
+    let moved = prs.slides.try_remove(from_index) ?? SlideState { uri: "", doc: .None, dirty: false }
+    if to_index <= prs.slides.len() {
+        let _ = try { prs.slides.insert(to_index, moved)? } catch { _ => () }
     }
-    let kept: Vec<SlideState> = Vec.new<SlideState>()
-    let p: u64 = 0u64
-    while p <= without.len() {
-        if p == to_index {
-            kept.push(moved.clone())
-        }
-        if p < without.len() {
-            kept.push(without[p].clone())
-        }
-        p += 1u64
-    }
-    prs.slides = kept
-    match prs.pres_doc.root.find("sldIdLst") {
-        .Some(lst) => {
-            let positions = sld_id_positions(lst.clone())
-            if from_index < positions.len() && to_index < positions.len() {
-                let from_pos = positions[from_index]
-                let moved_node: XmlNode = .Text("")
-                match lst.children[from_pos] {
-                    .Element(c) => moved_node = .Element(c.clone()),
-                    _ => {}
-                }
-                let without = rebuild_without_child_at(lst.clone(), from_pos)
-                let new_positions = sld_id_positions(without.clone())
-                let insert_at = if to_index < new_positions.len() { new_positions[to_index] } else { without.children.len() }
-                let rebuilt = XmlElem { name: without.name.clone(), attrs: without.attrs.clone(), children: Vec.new<XmlNode>() }
-                let j: u64 = 0u64
-                while j <= without.children.len() {
-                    if j == insert_at {
-                        rebuilt.children.push(moved_node.clone())
-                    }
-                    if j < without.children.len() {
-                        rebuilt.children.push(without.children[j].clone())
-                    }
-                    j += 1u64
-                }
-                prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldIdLst", rebuilt)
-                prs.pres_dirty = true
+    let nodes = sld_id_nodes(prs)
+    if from_index < nodes.len() && to_index < nodes.len() {
+        let node_id = nodes[from_index]
+        arena_detach(mut prs.pres_doc, node_id)
+        let remaining = sld_id_nodes(prs)
+        if to_index < remaining.len() {
+            arena_insert_before(mut prs.pres_doc, remaining[to_index], node_id)
+        } else {
+            match arena_find_child(prs.pres_doc, prs.pres_doc.root, "sldIdLst") {
+                .Some(lst) => arena_append_child(mut prs.pres_doc, lst, node_id),
+                .None => {}
             }
         }
-        .None => {}
+        prs.pres_dirty = true
     }
 }
 

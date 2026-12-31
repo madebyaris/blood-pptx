@@ -1,0 +1,99 @@
+namespace blood_pptx
+
+test "arena roundtrip is byte-identical" {
+    let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:p=\"urn:p\" xmlns:a=\"urn:a\" xmlns:mc=\"urn:mc\"><p:cSld><a:t>Hello &amp; goodbye</a:t><!-- note --><![CDATA[raw <stuff>]]><?pi data?><p:unknown attr='single &quot;q&quot;' other=\"&lt;x&gt;\">keep</p:unknown><mc:AlternateContent><mc:Choice Requires=\"a\"><a:fallback/></mc:Choice><mc:Fallback>fb</mc:Fallback></mc:AlternateContent><p:empty></p:empty><p:self/></p:cSld></p:sld>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "slide.xml")?
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out == src
+}
+
+test "arena bom stripped and decl preserved" {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    bytes.push(0xEFu8)
+    bytes.push(0xBBu8)
+    bytes.push(0xBFu8)
+    bytes.push_bytes(std.bytes.of_str("<?xml version=\"1.0\"?><r><a>hi</a></r>").view_of())
+    let doc = ArenaDoc.parse_part_bytes(bytes.view_of(), "x.xml")?
+    assert doc.has_decl
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out == "<?xml version=\"1.0\"?><r><a>hi</a></r>"
+    assert node_named(doc, doc.root, "r")
+}
+
+test "arena malformed rejected" {
+    let bad1 = try {
+        let _d = ArenaDoc.parse_part_bytes(std.bytes.of_str("<r><a></r>").view_of(), "x")?
+        true
+    } catch { _ => false }
+    assert !bad1
+    let bad2 = try {
+        let _d2 = ArenaDoc.parse_part_bytes(std.bytes.of_str("<r><a>").view_of(), "x")?
+        true
+    } catch { _ => false }
+    assert !bad2
+    let bad3 = try {
+        let _d3 = ArenaDoc.parse_part_bytes(std.bytes.of_str("").view_of(), "x")?
+        true
+    } catch { _ => false }
+    assert !bad3
+}
+
+test "arena in-place edit keeps untouched spans verbatim" {
+    let src = "<p:sld xmlns:a=\"urn:a\"><a:t>one &amp; only</a:t><b keep='yes'>untouched</b></p:sld>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "s.xml")?
+    let t = arena_find_child(doc, doc.root, "t") ?? NodeId { raw: 0u32 }
+    assert arena_text_content(doc, t) == "one & only"
+    arena_set_element_text(mut doc, t, "changed <text>")
+    let b = arena_find_child(doc, doc.root, "b") ?? NodeId { raw: 0u32 }
+    arena_set_attr(mut doc, b, "keep", "no")
+    arena_set_attr(mut doc, b, "added", "v&1")
+    assert (arena_get_attr(doc, b, "keep") ?? "") == "no"
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out == "<p:sld xmlns:a=\"urn:a\"><a:t>changed &lt;text&gt;</a:t><b keep='no' added=\"v&amp;1\">untouched</b></p:sld>"
+}
+
+test "arena detach and insert" {
+    let src = "<r><a>1</a><b>2</b><c>3</c></r>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "x")?
+    let b = arena_find_child(doc, doc.root, "b") ?? NodeId { raw: 0u32 }
+    arena_detach(mut doc, b)
+    let a = arena_find_child(doc, doc.root, "a") ?? NodeId { raw: 0u32 }
+    let c = arena_find_child(doc, doc.root, "c") ?? NodeId { raw: 0u32 }
+    arena_insert_after(mut doc, a, b)
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out == "<r><a>1</a><b>2</b><c>3</c></r>"
+    arena_remove_attr(mut doc, a, "missing")
+    let gone = arena_remove_attr(mut doc, c, "nope")
+    assert !gone
+}
+
+test "arena import and convert subtree" {
+    let src = "<p:sp><p:txBody><a:p><a:r><a:t>old</a:t></a:r></a:p></p:txBody></p:sp>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "x")?
+    let tx = arena_find_child(doc, doc.root, "txBody") ?? NodeId { raw: 0u32 }
+    let xml_tx = arena_to_xml_elem(doc, tx)
+    let p_el = xml_tx.find("p") ?? XmlElem.new("")
+    let r_el = p_el.find("r") ?? XmlElem.new("")
+    let t_el = r_el.find("t") ?? XmlElem.new("")
+    assert t_el.text_content() == "old"
+}
+
+test "arena import fresh subtree" {
+    let src = "<p:sp><p:txBody><a:p><a:r><a:t>old</a:t></a:r></a:p></p:txBody></p:sp>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "x")?
+    let fresh = build_txbody(TextFrame.plain("new text"))
+    let new_id = arena_import_elem(mut doc, doc.root, fresh)
+    assert new_id.raw != NO_IDX
+    let tx = arena_find_child(doc, doc.root, "txBody") ?? NodeId { raw: 0u32 }
+    arena_replace_child(mut doc, tx, new_id)
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out.contains("new text")
+    assert !out.contains("old")
+}
+
+test "arena fixture-like slide roundtrip" {
+    let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld name=\"Slide 1\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1\" y=\"2\"/><a:ext cx=\"3\" cy=\"4\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>slide 1 body 1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    let doc = ArenaDoc.parse_part_bytes(std.bytes.of_str(src).view_of(), "ppt/slides/slide1.xml")?
+    let out = doc.to_bytes()
+    assert out.view_of().eq(std.bytes.of_str(src))
+}
