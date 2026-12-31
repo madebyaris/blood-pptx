@@ -96,6 +96,29 @@ priv fn textbox_rect(x: u64, y: u64, cx: u64, cy: u64) -> Rect {
     Rect { left: emu_raw(x), top: emu_raw(y), width: emu_raw(cx), height: emu_raw(cy), rotation_deg: 0.0 }
 }
 
+@overflow(wrap)
+priv fn bench_lcg(seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let state: u64 = seed * 2654435761u64 + 2246822519u64
+    let i: u64 = 0u64
+    while i < n {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((state >> 33u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// Deterministic pseudo-random PNG of roughly `target` bytes (bench media
+/// generator; a real encoder output so `add_picture`'s inspector accepts it).
+pub fn bench_media_png(seed: u64, target: u64) -> Vec<u8> fails { PptxError } {
+    let w: u64 = 512u64
+    let h: u64 = (target / (w * 4u64)) + 1u64
+    let pixels: Vec<u8> = bench_lcg(seed, w * h * 4u64)
+    let img: image.Image = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: pixels }
+    try { image.png_encode(img)? } catch { e => fail PptxError.Image { err: e } }
+}
+
 pub fn Presentation.from_spec(spec: DeckSpec) -> Presentation needs { std.sys.Fs } fails { PptxError, std.sys.IoError } {
     let prs: Presentation = Presentation.new_with_size(emu_raw(if spec.wide { 12192000 } else { 9144000 }), emu_raw(6858000))
     prs.apply_spec(spec.clone())?

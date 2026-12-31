@@ -178,7 +178,7 @@ priv fn run_new(args: [str], force_check: bool) -> u8 needs { std.sys.Fs, std.sy
     }
     let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
         _ => {
-            std.sys.Stdio.eprintln("bppt: build failed")
+            std.sys.Stdio.eprintln("bppt: gen-create build failed")
             return 1u8
         },
     }
@@ -273,54 +273,8 @@ priv fn run_edit1(args: [str], save_it: bool) -> u8 needs { std.sys.Fs, std.sys.
     0u8
 }
 
-@overflow(wrap)
-priv fn lcg_bytes(seed: u64, n: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(n)
-    let state: u64 = seed * 2654435761u64 + 2246822519u64
-    let i: u64 = 0u64
-    while i < n {
-        state = state * 6364136223846793005u64 + 1442695040888963407u64
-        out.push(((state >> 33u64) & 0xFFu64).to_u8())
-        i += 1u64
-    }
-    out
-}
-
-priv fn png_chunk_bytes(mut out: std.bytes.Bytes, typ: str, data: [u8]) {
-    out.push_u32_be(data.len().to_u32())
-    out.push_str(typ.clone())
-    out.push_bytes(data)
-    let crc_in: std.bytes.Bytes = std.bytes.Bytes.new()
-    crc_in.push_str(typ.clone())
-    crc_in.push_bytes(data)
-    out.push_u32_be(std.hash.crc32(crc_in.view_of()))
-}
-
-priv fn media_png_bytes(seed: u64, target: u64) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target + 4096u64)
-    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
-    let ihdr: std.bytes.Bytes = std.bytes.Bytes.new()
-    ihdr.push_u32_be(512u32)
-    ihdr.push_u32_be(1u32)
-    ihdr.push_byte(8u8)
-    ihdr.push_byte(6u8)
-    ihdr.push_byte(0u8)
-    ihdr.push_byte(0u8)
-    ihdr.push_byte(0u8)
-    png_chunk_bytes(mut out, "IHDR", ihdr.view_of())
-    let overhead: u64 = 53u64
-    let pad_len: u64 = if target > overhead + 100u64 { target - overhead - 100u64 } else { 100u64 }
-    let pad: Vec<u8> = lcg_bytes(seed, pad_len)
-    png_chunk_bytes(mut out, "pAdD", pad.view_of())
-    let row: Vec<u8> = lcg_bytes(seed + 1u64, 512u64 * 4u64)
-    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + row.len())
-    raw.push_byte(0u8)
-    raw.push_bytes(row.view_of())
-    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw.view_of())
-    png_chunk_bytes(mut out, "IDAT", idat.view_of())
-    let empty_data: [u8; 0] = []
-    png_chunk_bytes(mut out, "IEND", empty_data)
-    std.bytes.Bytes.into_vec(out)
+priv fn bench_png(seed: u64, target: u64) -> Vec<u8> {
+    try { blood_pptx.bench_media_png(seed, target)? } catch { _ => Vec.new<u8>() }
 }
 
 priv fn parse_u64_flag(args: [str], name: str, fallback: u64) -> u64 {
@@ -374,7 +328,7 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         }
         if media_count > 0u64 && i <= media_count {
             let disk: str = "$media_dir/image$i.png"
-            let wrote: bool = try { std.sys.Fs.write(disk.clone(), media_png_bytes(i * 7919u64, media_bytes))?; true } catch { _ => false }
+            let wrote: bool = try { std.sys.Fs.write(disk.clone(), bench_png(i * 7919u64, media_bytes))?; true } catch { _ => false }
             if !wrote {
                 std.sys.Stdio.eprintln("bppt: cannot write media temp file")
                 return 1u8
@@ -386,8 +340,32 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         i += 1u64
     }
     let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
+        blood_pptx.PptxError.Zip { err } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed zip $err")
+            return 1u8
+        },
+        blood_pptx.PptxError.Image { err } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed image $err")
+            return 1u8
+        },
+        blood_pptx.PptxError.MissingPart { uri } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed missing $uri")
+            return 1u8
+        },
+        blood_pptx.PptxError.InvalidPart { uri, reason } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed invalid $uri: $reason")
+            return 1u8
+        },
+        blood_pptx.PptxError.InvalidArgument { message } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed arg $message")
+            return 1u8
+        },
+        blood_pptx.PptxError.IndexOutOfRange { kind, index, len } => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed index $kind $index/$len")
+            return 1u8
+        },
         _ => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed")
+            std.sys.Stdio.eprintln("bppt: gen-create build failed other")
             return 1u8
         },
     }
