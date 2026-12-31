@@ -36,6 +36,9 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  bppt extract-text <file.pptx> [--slide N] [--notes] [--format text|markdown|json]")
     std.sys.Stdio.eprintln("  bppt preview <file.pptx> --slide N --out out.png [--width 1280] [--format png|svg]")
     std.sys.Stdio.eprintln("  bppt replace-text <file.pptx> --find OLD --replace NEW --out out.pptx [--slide N]")
+    std.sys.Stdio.eprintln("  bppt new <spec.deck.md|spec.deck.json> -o <out.pptx> [--format md|json] [--base-dir DIR] [--check] [--json-errors]")
+    std.sys.Stdio.eprintln("  bppt check <spec.deck.md|spec.deck.json> [--base-dir DIR]")
+    std.sys.Stdio.eprintln("  bppt edit1 <file.pptx> <new-text> -o <out.pptx> | edit1-nosave <file.pptx> <new-text>")
     0u8
 }
 
@@ -444,6 +447,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if cmd.clone() == "replace-text" {
         return run_replace(rest)
+    }
+    if cmd.clone() == "new" {
+        return run_new(rest, false)
+    }
+    if cmd.clone() == "check" {
+        return run_new(rest, true)
+    }
+    if cmd.clone() == "edit1" {
+        return run_edit1(rest, true)
+    }
+    if cmd.clone() == "edit1-nosave" {
+        return run_edit1(rest, false)
+    }
+    if cmd.clone() == "gen-create" {
+        return run_gen_create(rest)
     }
     if cmd.clone() == "--help" || cmd.clone() == "-h" || cmd.clone() == "help" {
         return usage()

@@ -1,0 +1,405 @@
+namespace bppt
+
+// v0.2 commands: declarative spec (`new`/`check`), bench-oriented
+// `edit1`/`edit1-nosave`/`gen-create`. Existing v0.1 commands stay in main.blood.
+
+priv fn lower_ext(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte((b + 32u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => "".clone() }
+}
+
+priv fn out_value(args: [str]) -> str {
+    match flag_value(args, "-o") {
+        .Some(v) => v.clone(),
+        .None => match flag_value(args, "--out") {
+            .Some(v) => v.clone(),
+            .None => "".clone(),
+        },
+    }
+}
+
+priv fn positional_at(args: [str], idx: u64) -> str {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if !a.clone().starts_with("-") {
+            if seen == idx {
+                return a.clone()
+            }
+            seen += 1u64
+        } else if a == "-o" || a == "--out" || a == "--format" || a == "--base-dir" || a == "--width" || a == "--slides" || a == "--media" || a == "--media-bytes" {
+            i += 1u64
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+priv fn spec_line_of(text: str, needle: str) -> (u64, str) {
+    let i: u64 = 0u64
+    for line in text.split("\n") {
+        i += 1u64
+        if line.contains(needle.clone()) {
+            return (i, line.clone())
+        }
+    }
+    (0u64, "".clone())
+}
+
+priv fn render_spec_errors(file: str, text: str, errors: Vec<blood_pptx.SpecError>, json_errors: bool) needs { std.sys.Stdio } {
+    if json_errors {
+        let out: str = "["
+        let first: bool = true
+        for e in errors.view_of() {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push("{\"code\":\"${blood_pptx.spec_error_code_name(e.code)}\",\"line\":${e.span.line},\"col\":${e.span.col},\"slide\":${e.slide},\"message\":\"${e.message}\"}")
+        }
+        out.push("]")
+        std.sys.Stdio.eprintln(out.clone())
+        return
+    }
+    let lines: Vec<str> = text.split("\n")
+    for e in errors.view_of() {
+        let src_line: str = "".clone()
+        if e.span.line >= 1u64 && e.span.line <= lines.len() {
+            src_line = lines[e.span.line - 1u64].clone()
+        }
+        std.sys.Stdio.eprintln(blood_pptx.format_spec_error(file.clone(), e.clone(), src_line.clone()))
+    }
+}
+
+priv fn resolve_spec_images(spec: blood_pptx.DeckSpec, base_dir: str, spec_text: str) -> (blood_pptx.DeckSpec, Vec<blood_pptx.SpecError>) needs { std.sys.Fs } {
+    let out: blood_pptx.DeckSpec = spec.clone()
+    let errors: Vec<blood_pptx.SpecError> = Vec.new<blood_pptx.SpecError>()
+    let si: u64 = 0u64
+    while si < out.slides.len() {
+        let slide_copy = out.slides[si].clone()
+        if slide_copy.image is .Some(img) {
+            let src: str = img.source.clone()
+            let full: str = if src.starts_with("/") {
+                src.clone()
+            } else if base_dir != "" {
+                std.path.join(base_dir.clone(), src.clone())
+            } else {
+                src.clone()
+            }
+            let exists: bool = try { std.sys.Fs.exists(full.clone())? } catch { _ => false }
+            if !exists {
+                let (line_no, _lt) = spec_line_of(spec_text.clone(), src.clone())
+                errors.push(blood_pptx.spec_error_new(blood_pptx.SpecErrorCode.MissingImage, line_no, 1u64, si + 1u64, "image not found: $src (resolved: $full)".clone()))
+            } else {
+                let ext: str = "".clone()
+                let j: u64 = full.len()
+                while j > 0u64 {
+                    j -= 1u64
+                    if full.byte(j) == 46u8 {
+                        ext = lower_ext(full[j + 1u64..full.len()].clone())
+                        break
+                    }
+                    if full.byte(j) == 47u8 {
+                        break
+                    }
+                }
+                if ext == "jpeg" {
+                    ext = "jpg".clone()
+                }
+                let nimg: blood_pptx.ImageData = img.clone()
+                nimg.file_path = full.clone()
+                nimg.ext = ext.clone()
+                out.slides[si].image = .Some(nimg)
+            }
+        }
+        si += 1u64
+    }
+    (out, errors)
+}
+
+priv fn run_new(args: [str], force_check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let spec_path: str = positional_at(args.clone(), 0u64)
+    let output: str = out_value(args.clone())
+    let check_only: bool = force_check || has_flag(args.clone(), "--check")
+    let json_errors: bool = has_flag(args.clone(), "--json-errors")
+    if spec_path == "" || (output == "" && !check_only) {
+        std.sys.Stdio.eprintln("usage: bppt new <spec.deck.md|spec.deck.json> -o <out.pptx> [--format md|json] [--base-dir DIR] [--check] [--json-errors]")
+        return 2u8
+    }
+    let fmt: str = match flag_value(args.clone(), "--format") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    if fmt == "" {
+        fmt = if spec_path.ends_with(".json") { "json".clone() } else { "md".clone() }
+    }
+    let text: str = try { std.sys.Fs.read_text(spec_path.clone())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: cannot read spec '$spec_path'")
+            return 1u8
+        },
+    }
+    let parsed = if fmt == "json" {
+        blood_pptx.parse_deck_json(text.clone())
+    } else {
+        blood_pptx.parse_deck_md(text.clone())
+    }
+    let spec0: blood_pptx.DeckSpec = match parsed {
+        .Ok(s) => s,
+        .Err(errs) => {
+            render_spec_errors(spec_path.clone(), text.clone(), errs, json_errors)
+            return 1u8
+        },
+    }
+    let base_dir: str = match flag_value(args.clone(), "--base-dir") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    if base_dir == "" {
+        base_dir = try { std.path.parent(spec_path.clone())? } catch { _ => "".clone() }
+    }
+    let (spec, img_errors) = resolve_spec_images(spec0.clone(), base_dir.clone(), text.clone())
+    if !img_errors.is_empty() {
+        render_spec_errors(spec_path.clone(), text.clone(), img_errors, json_errors)
+        return 1u8
+    }
+    if check_only {
+        std.sys.Stdio.write_out("ok: ${spec.slides.len()} slides\n") ?? ()
+        return 0u8
+    }
+    let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: build failed")
+            return 1u8
+        },
+    }
+    let saved: bool = try { prs.save(output.clone())?; true } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: save failed")
+            return 1u8
+        },
+    }
+    let _ = saved
+    0u8
+}
+
+priv fn run_edit1(args: [str], save_it: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let input: str = positional_at(args.clone(), 0u64)
+    let new_text: str = positional_at(args.clone(), 1u64)
+    let output: str = out_value(args.clone())
+    if input == "" || new_text == "" || (save_it && output == "") {
+        std.sys.Stdio.eprintln("usage: bppt edit1 <deck.pptx> <new-text> -o <out.pptx>")
+        return 2u8
+    }
+    let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.open(input.clone())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: cannot open '$input'")
+            return 1u8
+        },
+    }
+    let slide = try { prs.slide(0u64)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: no slide 1")
+            return 1u8
+        },
+    }
+    let shapes = try { slide.shapes(prs)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: cannot read shapes")
+            return 1u8
+        },
+    }
+    let done: bool = false
+    for sh in shapes.view_of() {
+        if done {
+            break
+        }
+        match sh {
+            .TextBox { id, text, .. } => {
+                let tf: blood_pptx.TextFrame = text.clone()
+                let pi: u64 = 0u64
+                while pi < tf.paragraphs.len() {
+                    if !tf.paragraphs[pi].runs.is_empty() {
+                        tf.paragraphs[pi].runs[0].text = new_text.clone()
+                        let ok: bool = try { slide.set_shape_text(mut prs, id, tf.clone())?; true } catch { _ => false }
+                        if ok {
+                            done = true
+                        }
+                        break
+                    }
+                    pi += 1u64
+                }
+            },
+            .AutoShape { id, text, .. } => {
+                let tf2: blood_pptx.TextFrame = text.clone()
+                let pi2: u64 = 0u64
+                while pi2 < tf2.paragraphs.len() {
+                    if !tf2.paragraphs[pi2].runs.is_empty() {
+                        tf2.paragraphs[pi2].runs[0].text = new_text.clone()
+                        let ok2: bool = try { slide.set_shape_text(mut prs, id, tf2.clone())?; true } catch { _ => false }
+                        if ok2 {
+                            done = true
+                        }
+                        break
+                    }
+                    pi2 += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    if !done {
+        std.sys.Stdio.eprintln("bppt: slide 1 has no text run to edit")
+        return 1u8
+    }
+    if save_it {
+        let saved: bool = try { prs.save(output.clone())?; true } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bppt: save failed")
+                return 1u8
+            },
+        }
+        let _ = saved
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn lcg_bytes(seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let state: u64 = seed * 2654435761u64 + 2246822519u64
+    let i: u64 = 0u64
+    while i < n {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((state >> 33u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn png_chunk_bytes(mut out: std.bytes.Bytes, typ: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(typ.clone())
+    out.push_bytes(data)
+    let crc_in: std.bytes.Bytes = std.bytes.Bytes.new()
+    crc_in.push_str(typ.clone())
+    crc_in.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(crc_in.view_of()))
+}
+
+priv fn media_png_bytes(seed: u64, target: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target + 4096u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    ihdr.push_u32_be(512u32)
+    ihdr.push_u32_be(1u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    png_chunk_bytes(mut out, "IHDR", ihdr.view_of())
+    let overhead: u64 = 53u64
+    let pad_len: u64 = if target > overhead + 100u64 { target - overhead - 100u64 } else { 100u64 }
+    let pad: Vec<u8> = lcg_bytes(seed, pad_len)
+    png_chunk_bytes(mut out, "pAdD", pad.view_of())
+    let row: Vec<u8> = lcg_bytes(seed + 1u64, 512u64 * 4u64)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + row.len())
+    raw.push_byte(0u8)
+    raw.push_bytes(row.view_of())
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw.view_of())
+    png_chunk_bytes(mut out, "IDAT", idat.view_of())
+    let empty_data: [u8; 0] = []
+    png_chunk_bytes(mut out, "IEND", empty_data)
+    std.bytes.Bytes.into_vec(out)
+}
+
+priv fn parse_u64_flag(args: [str], name: str, fallback: u64) -> u64 {
+    match flag_value(args, name.clone()) {
+        .Some(v) => try { std.num.parse_u64(v.clone())? } catch { _ => fallback },
+        .None => fallback,
+    }
+}
+
+priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let output: str = positional_at(args.clone(), 0u64)
+    let n: u64 = parse_u64_flag(args.clone(), "--slides", 10u64)
+    let media_count: u64 = parse_u64_flag(args.clone(), "--media", 0u64)
+    let media_bytes: u64 = parse_u64_flag(args.clone(), "--media-bytes", 2097152u64)
+    let text_heavy: bool = has_flag(args.clone(), "--text-heavy")
+    if output == "" || n == 0u64 {
+        std.sys.Stdio.eprintln("usage: bppt gen-create <out.pptx> --slides N [--media M] [--media-bytes B] [--text-heavy]")
+        return 2u8
+    }
+    let media_dir: str = "$output.media-tmp"
+    if media_count > 0u64 {
+        let mk: bool = try { std.sys.Fs.make_dir_all(media_dir.clone())?; true } catch { _ => false }
+        if !mk {
+            std.sys.Stdio.eprintln("bppt: cannot create media temp dir")
+            return 1u8
+        }
+    }
+    let spec: blood_pptx.DeckSpec = blood_pptx.deck_spec_new()
+    spec.title = "Bench Deck".clone()
+    let i: u64 = 1u64
+    while i <= n {
+        let slide: blood_pptx.SlideSpec = blood_pptx.slide_spec_new("title-body")
+        slide.title_runs = [blood_pptx.run_plain("Slide $i")]
+        if text_heavy {
+            let p: u64 = 0u64
+            while p < 40u64 {
+                let r2: blood_pptx.RunSpec = blood_pptx.run_plain("bold-$p ")
+                r2.bold = true
+                let r3: blood_pptx.RunSpec = blood_pptx.run_plain("italic-$p")
+                r3.italic = true
+                slide.paras.push(blood_pptx.ParaSpec { level: 0u64, ordered: false, runs: [blood_pptx.run_plain("Paragraph $p of slide $i with some plain text "), r2.clone(), r3.clone()] })
+                p += 1u64
+            }
+            slide.table = .Some(blood_pptx.TableData { headers: ["A".clone(), "B".clone(), "C".clone(), "D".clone(), "E".clone(), "F".clone()], rows: [["1".clone(), "2".clone(), "3".clone(), "4".clone(), "5".clone(), "6".clone()], ["7".clone(), "8".clone(), "9".clone(), "10".clone(), "11".clone(), "12".clone()]] })
+        } else {
+            let j: u64 = 1u64
+            while j <= 5u64 {
+                slide.paras.push(blood_pptx.ParaSpec { level: 0u64, ordered: false, runs: [blood_pptx.run_plain("Point $j on slide $i")] })
+                j += 1u64
+            }
+        }
+        if media_count > 0u64 && i <= media_count {
+            let disk: str = "$media_dir/image$i.png"
+            let wrote: bool = try { std.sys.Fs.write(disk.clone(), media_png_bytes(i * 7919u64, media_bytes))?; true } catch { _ => false }
+            if !wrote {
+                std.sys.Stdio.eprintln("bppt: cannot write media temp file")
+                return 1u8
+            }
+            slide.image = .Some(blood_pptx.ImageData { source: "".clone(), file_path: disk.clone(), fit: "contain".clone(), bytes: Vec.new<u8>(), ext: "png".clone(), x_emu: 457200u64, y_emu: 1600200u64, w_emu: 8229600u64, h_emu: 4525962u64 })
+        }
+        slide.notes = "Generated slide $i notes".clone()
+        spec.slides.push(slide.clone())
+        i += 1u64
+    }
+    let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: gen-create build failed")
+            return 1u8
+        },
+    }
+    let saved: bool = try { prs.save(output.clone())?; true } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bppt: gen-create save failed")
+            return 1u8
+        },
+    }
+    let _ = saved
+    if media_count > 0u64 {
+        let _rm: bool = try { std.sys.Fs.remove_tree(media_dir.clone())?; true } catch { _ => false }
+    }
+    0u8
+}

@@ -118,7 +118,7 @@ def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, create_
         if op == "create":
             return [bppt, "gen-create", out_path] + params
         if op == "preview_1":
-            return [bppt, "preview1", deck_path, "-o", png_path]
+            return [bppt, "preview", deck_path, "--slide", "1", "--out", png_path, "--width", "1280"]
     if tool == "python-pptx":
         script = os.path.join(HERE, "adapters", "python_pptx_bench.py")
         py = sys.executable

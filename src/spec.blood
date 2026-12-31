@@ -1,0 +1,1491 @@
+namespace blood_pptx
+
+// (ported helpers shared with the spec parser)
+pub fn find_at(s: str, needle: str, from: u64) -> u64 {
+    try { s.find_from(needle, from)? } catch { std.NotFound { .. } => u64.MAX }
+}
+
+pub fn push_codepoint(mut b: std.bytes.Bytes, c: u32) {
+    if c < 128 {
+        b.push_byte(c.to_u8())
+    } else if c < 2048 {
+        b.push_byte((192 + c / 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        b.push_byte((224 + c / 4096).to_u8())
+        b.push_byte((128 + (c / 64) % 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    } else {
+        b.push_byte((240 + c / 262144).to_u8())
+        b.push_byte((128 + (c / 4096) % 64).to_u8())
+        b.push_byte((128 + (c / 64) % 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    }
+}
+
+
+// Declarative deck spec: `.deck.md` (primary) and 1:1 `.deck.json`, both
+// compiling to the same DeckSpec IR. Errors carry line:col spans.
+
+pub enum SpecErrorCode {
+    SyntaxError,
+    UnknownDirective,
+    UnknownThemeToken,
+    InvalidColor,
+    InvalidUnit,
+    UnknownLayout,
+    MissingPlaceholder,
+    RaggedTable,
+    InvalidChartData,
+    MissingImage,
+    DuplicateKey,
+    BulletLevelTooDeep,
+}
+
+pub struct SpecSpan {
+    pub line: u64,
+    pub col: u64,
+    pub len: u64,
+}
+
+pub struct SpecError {
+    pub code: SpecErrorCode,
+    pub span: SpecSpan,
+    pub slide: u64,
+    pub message: str,
+    pub hint: str,
+}
+
+pub fn deck_layout_index(name: str) -> u64 {
+    if name == "blank" { return 0 }
+    if name == "title" { return 1 }
+    if name == "title-body" { return 2 }
+    if name == "two-column" { return 3 }
+    if name == "section" { return 4 }
+    if name == "title-only" { return 5 }
+    u64.MAX
+}
+
+pub fn deck_layout_name(idx: u64) -> str {
+    if idx == 1 { return "title".clone() }
+    if idx == 2 { return "title-body".clone() }
+    if idx == 3 { return "two-column".clone() }
+    if idx == 4 { return "section".clone() }
+    if idx == 5 { return "title-only".clone() }
+    "blank".clone()
+}
+
+pub fn spec_error_new(code: SpecErrorCode, line: u64, col: u64, slide: u64, message: str) -> SpecError {
+    SpecError { code: code.clone(), span: SpecSpan { line: line, col: col, len: 1 }, slide: slide, message: message.clone(), hint: "" }
+}
+
+pub fn spec_error_code_name(code: SpecErrorCode) -> str {
+    match code {
+        .SyntaxError => "SyntaxError",
+        .UnknownDirective => "UnknownDirective",
+        .UnknownThemeToken => "UnknownThemeToken",
+        .InvalidColor => "InvalidColor",
+        .InvalidUnit => "InvalidUnit",
+        .UnknownLayout => "UnknownLayout",
+        .MissingPlaceholder => "MissingPlaceholder",
+        .RaggedTable => "RaggedTable",
+        .InvalidChartData => "InvalidChartData",
+        .MissingImage => "MissingImage",
+        .DuplicateKey => "DuplicateKey",
+        .BulletLevelTooDeep => "BulletLevelTooDeep",
+    }
+}
+
+pub fn format_spec_error(file: str, e: SpecError, src_line: str) -> str {
+    let out: str = "$file:${e.span.line}:${e.span.col}: error[${spec_error_code_name(e.code)}]: ${e.message}"
+    if e.slide > 0 {
+        out.push(" (slide ${e.slide})")
+    }
+    if src_line != "" {
+        out.push("\n$src_line")
+        out.push("\n")
+        let i: u64 = 1
+        while i < e.span.col {
+            out.push(" ")
+            i = i + 1
+        }
+        out.push("^^^")
+    }
+    if e.hint != "" {
+        out.push("\n  hint: ${e.hint}")
+    }
+    out.clone()
+}
+
+priv fn is_hex6(s: str) -> bool {
+    if s.len() != 6 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn normalize_color(v: str, theme: ThemeSpec) -> (str, u64) {
+    // (hex6 without #, error_code) error_code: 0 ok, 1 invalid color, 2 unknown token
+    if v.starts_with("$") {
+        let tok: str = v[1..v.len()].clone()
+        if tok == "bg" { return (theme.bg.clone(), 0) }
+        if tok == "fg" { return (theme.fg.clone(), 0) }
+        if tok == "accent" { return (theme.accent.clone(), 0) }
+        if tok == "accent2" { return (theme.accent2.clone(), 0) }
+        if tok == "muted" { return (theme.muted.clone(), 0) }
+        return ("", 2)
+    }
+    let hex: str = if v.starts_with("#") { v[1..v.len()].clone() } else { v.clone() }
+    if is_hex6(hex) {
+        return (hex, 0)
+    }
+    ("", 1)
+}
+
+priv fn layout_has_title(layout: str) -> bool {
+    layout == "title" || layout == "title-body" || layout == "two-column" || layout == "section" || layout == "title-only"
+}
+
+priv fn layout_has_subtitle(layout: str) -> bool {
+    layout == "title" || layout == "section"
+}
+
+pub fn deck_layout_names() -> Vec<str> {
+    ["blank", "title", "title-body", "two-column", "section", "title-only"]
+}
+
+priv fn parse_inline(text: str, mut errors: Vec<SpecError>, line: u64, slide: u64) -> Vec<RunSpec> {
+    let runs: Vec<RunSpec> = Vec.new<RunSpec>()
+    let pos: u64 = 0
+    let len: u64 = text.len()
+    while pos < len {
+        let bold_at: u64 = find_at(text, "**", pos)
+        let ital_at: u64 = find_at(text, "*", pos)
+        let mono_at: u64 = find_at(text, "`", pos)
+        // Pick the earliest marker; ** wins ties with * at same spot.
+        let best: u64 = u64.MAX
+        let kind: u64 = 0
+        if bold_at != u64.MAX && bold_at < best {
+            best = bold_at
+            kind = 1
+        }
+        if mono_at != u64.MAX && mono_at < best {
+            best = mono_at
+            kind = 3
+        }
+        if ital_at != u64.MAX && ital_at < best {
+            best = ital_at
+            kind = 2
+        }
+        if best == u64.MAX {
+            runs.push(run_plain(text[pos..len].clone()))
+            break
+        }
+        if best > pos {
+            runs.push(run_plain(text[pos..best].clone()))
+        }
+        if kind == 1 {
+            let close: u64 = find_at(text, "**", best + 2)
+            if close == u64.MAX {
+                errors.push(spec_error_new(.SyntaxError, line, best + 2, slide, "unclosed ** bold marker"))
+                runs.push(run_plain(text[best..len].clone()))
+                break
+            }
+            let r: RunSpec = run_plain(text[best + 2..close].clone())
+            r.bold = true
+            runs.push(r)
+            pos = close + 2
+        } else if kind == 2 {
+            // Single * not part of ** (bold_at == best handled above as kind 1 only when bold earlier; if bold_at==ital_at, kind stays 1).
+            let close: u64 = find_at(text, "*", best + 1)
+            if close == u64.MAX || close == best + 1 {
+                errors.push(spec_error_new(.SyntaxError, line, best + 2, slide, "unclosed * italic marker"))
+                runs.push(run_plain(text[best..len].clone()))
+                break
+            }
+            let r2: RunSpec = run_plain(text[best + 1..close].clone())
+            r2.italic = true
+            runs.push(r2)
+            pos = close + 1
+        } else {
+            let close2: u64 = find_at(text, "`", best + 1)
+            if close2 == u64.MAX {
+                errors.push(spec_error_new(.SyntaxError, line, best + 2, slide, "unclosed ` code marker"))
+                runs.push(run_plain(text[best..len].clone()))
+                break
+            }
+            let r3: RunSpec = run_plain(text[best + 1..close2].clone())
+            r3.mono = true
+            runs.push(r3)
+            pos = close2 + 1
+        }
+    }
+    if runs.is_empty() {
+        runs.push(run_plain(""))
+    }
+    runs
+}
+
+priv fn split_cells(line: str) -> Vec<str> {
+    let cells: Vec<str> = Vec.new<str>()
+    for part in line.split("|") {
+        let t: str = part.trim().clone()
+        // Leading/trailing empty from surrounding pipes are dropped by caller logic below.
+        cells.push(t)
+    }
+    // Drop first empty (before leading |) and last empty (after trailing |).
+    if !cells.is_empty() && cells[0] == "" {
+        let _x: Vec<str> = cells.slice(1, cells.len())
+        cells = _x
+    }
+    if !cells.is_empty() && cells[cells.len() - 1] == "" {
+        cells = cells.slice(0, cells.len() - 1)
+    }
+    cells
+}
+
+priv fn is_table_sep(line: str) -> bool {
+    let cells: Vec<str> = split_cells(line)
+    if cells.is_empty() { return false }
+    for c in cells.view_of() {
+        if c == "" { return false }
+        for i in 0..c.len() {
+            let b: u8 = c.byte(i)
+            if b != 45 && b != 58 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_unit_emu(v: str) -> (u64, bool) {
+    // Returns (emu, ok). Units: in, cm, pt, px, or bare number = inches? Bare = px.
+    let i: u64 = 0
+    while i < v.len() {
+        let b: u8 = v.byte(i)
+        if (b >= 48 && b <= 57) || b == 46 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i == 0 { return (0, false) }
+    let num_str: str = v[0..i].clone()
+    let unit: str = v[i..v.len()].clone()
+    let num: f64 = try { std.num.parse_f64(num_str.clone())? } catch { _ => return (0, false) }
+    let mul: f64 = if unit == "in" {
+        914400.0
+    } else if unit == "cm" {
+        360000.0
+    } else if unit == "pt" {
+        12700.0
+    } else if unit == "px" {
+        9525.0
+    } else if unit == "emu" {
+        1.0
+    } else {
+        return (0, false)
+    }
+    let emu: f64 = num * mul
+    (emu.to_u64(), true)
+}
+
+priv fn parse_image_line(line: str, line_no: u64, slide_no: u64, mut errors: Vec<SpecError>) -> ImageData {
+    // ![alt](path){kv}
+    let open_paren: u64 = find_at(line, "](", 0)
+    let close_paren: u64 = if open_paren == u64.MAX { u64.MAX } else { find_at(line, ")", open_paren) }
+    let path: str = ""
+    if open_paren != u64.MAX && close_paren != u64.MAX {
+        path = line[open_paren + 2..close_paren].clone()
+    } else {
+        errors.push(spec_error_new(.SyntaxError, line_no, 1, slide_no, "malformed image (expected ![alt](path))"))
+    }
+    let img: ImageData = ImageData { source: path.clone(), fit: "contain", bytes: Vec.new<u8>(), ext: "", x_emu: 0, y_emu: 0, w_emu: 0, h_emu: 0 }
+    let brace_at: u64 = find_at(line, "{", close_paren)
+    if brace_at != u64.MAX {
+        let brace_end: u64 = find_at(line, "}", brace_at)
+        if brace_end != u64.MAX {
+            let kv_str: str = line[brace_at + 1..brace_end].clone()
+            for pair in kv_str.split(" ") {
+                let p: str = pair.trim().clone()
+                let eq: u64 = if p == "" { u64.MAX } else { find_at(p, "=", 0) }
+                if eq != u64.MAX {
+                let key: str = p[0..eq].clone()
+                let val: str = p[eq + 1..p.len()].clone()
+                if key == "fit" {
+                    img.fit = val.clone()
+                } else if key == "x" || key == "y" || key == "w" || key == "h" {
+                    let (emu, ok) = parse_unit_emu(val.clone())
+                    if !ok {
+                        errors.push(spec_error_new(.InvalidUnit, line_no, brace_at + 2, slide_no, "invalid unit in '$val' (use in, cm, pt or px)".clone()))
+                    } else if key == "x" {
+                        img.x_emu = emu
+                    } else if key == "y" {
+                        img.y_emu = emu
+                    } else if key == "w" {
+                        img.w_emu = emu
+                    } else {
+                        img.h_emu = emu
+                    }
+                }
+                }
+            }
+        }
+    }
+    img
+}
+
+priv fn trim_cr(s: str) -> str {
+    let t: str = s.clone()
+    if t.ends_with("\r") {
+        return t[0..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 32 {
+            n = n + 1
+        } else if b == 9 {
+            n = n + 2
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn chart_title_of(line: str) -> str {
+    let at: u64 = find_at(line, "title=", 0)
+    if at == u64.MAX { return "" }
+    let rest: str = line[at + 6..line.len()].clone()
+    if rest.starts_with("\"") {
+        let end: u64 = find_at(rest, "\"", 1)
+        if end != u64.MAX {
+            return rest[1..end].clone()
+        }
+    }
+    let end2: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 32 {
+            end2 = i
+            break
+        }
+    }
+    rest[0..end2].clone()
+}
+
+priv fn chart_kind_of(line: str) -> str {
+    // ```chart column title="..."
+    let rest: str = line[8..line.len()].clone()
+    let t: str = rest.trim().clone()
+    let end: u64 = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == 32 {
+            end = i
+            break
+        }
+    }
+    t[0..end].clone()
+}
+
+pub fn parse_deck_md(text: str) -> Result<DeckSpec, Vec<SpecError>> {
+    let raw_lines: Vec<str> = text.split("\n")
+    let lines: Vec<str> = Vec.new<str>()
+    for l in raw_lines.view_of() {
+        lines.push(trim_cr(l.clone()))
+    }
+    let errors: Vec<SpecError> = Vec.new<SpecError>()
+    let spec: DeckSpec = deck_spec_new()
+    let i: u64 = 0
+    // Frontmatter.
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        i = 1
+        let in_theme: bool = false
+        let seen: Vec<str> = Vec.new<str>()
+        let closed: bool = false
+        while i < lines.len() {
+            let line: str = lines[i].clone()
+            let line_no: u64 = i + 1
+            i = i + 1
+            if line.trim() == "---" {
+                closed = true
+                break
+            }
+            let indented: bool = line.starts_with("  ")
+            let body: str = line.trim().clone()
+            let colon: u64 = find_at(body, ":", 0)
+            if colon == u64.MAX {
+                errors.push(spec_error_new(.SyntaxError, line_no, 1, 0, "expected key: value in frontmatter"))
+                continue
+            }
+            let key: str = body[0..colon].clone()
+            let val: str = body[colon + 1..body.len()].trim().clone()
+            if indented && in_theme {
+                if seen.contains("theme:$key") {
+                    errors.push(spec_error_new(.DuplicateKey, line_no, 1, 0, "duplicate theme key '$key'".clone()))
+                }
+                seen.push("theme:$key".clone())
+                let (hex, ecode): (str, u64) = if key == "font_title" || key == "font_body" { ("", 0) } else { normalize_color(val.clone(), spec.theme.clone()) }
+                if ecode == 1 {
+                    errors.push(spec_error_new(.InvalidColor, line_no, colon + 3, 0, "invalid color '$val' (expected #RRGGBB)".clone()))
+                } else if ecode == 2 {
+                    errors.push(spec_error_new(.UnknownThemeToken, line_no, colon + 3, 0, "unknown theme token '$val'".clone()))
+                } else if key == "bg" {
+                    spec.theme.bg = hex.clone()
+                } else if key == "fg" {
+                    spec.theme.fg = hex.clone()
+                } else if key == "accent" {
+                    spec.theme.accent = hex.clone()
+                } else if key == "accent2" {
+                    spec.theme.accent2 = hex.clone()
+                } else if key == "muted" {
+                    spec.theme.muted = hex.clone()
+                } else if key == "font_title" {
+                    spec.theme.font_title = val.clone()
+                } else if key == "font_body" {
+                    spec.theme.font_body = val.clone()
+                } else {
+                    errors.push(spec_error_new(.UnknownDirective, line_no, 1, 0, "unknown theme key '$key'".clone()))
+                }
+            } else if key == "theme" {
+                in_theme = true
+            } else {
+                in_theme = false
+                if seen.contains(key.clone()) {
+                    errors.push(spec_error_new(.DuplicateKey, line_no, 1, 0, "duplicate frontmatter key '$key'".clone()))
+                }
+                seen.push(key.clone())
+                if key == "title" {
+                    spec.title = val.clone()
+                } else if key == "author" {
+                    spec.author = val.clone()
+                } else if key == "size" {
+                    if val == "16:9" {
+                        spec.wide = true
+                    } else if val == "4:3" {
+                        spec.wide = false
+                    } else {
+                        errors.push(spec_error_new(.SyntaxError, line_no, colon + 3, 0, "invalid size '$val' (expected 16:9 or 4:3)".clone()))
+                    }
+                } else {
+                    errors.push(spec_error_new(.UnknownDirective, line_no, 1, 0, "unknown frontmatter key '$key'".clone()))
+                }
+            }
+        }
+        if !closed {
+            errors.push(spec_error_new(.SyntaxError, 1, 1, 0, "unterminated frontmatter"))
+        }
+    }
+    // Slides.
+    let cur: SlideSpec = slide_spec_new("title")
+    let slide_no: u64 = 1
+    let slot_right: bool = false
+    let slot_line: u64 = 0
+    let title_line: u64 = 0
+    let subtitle_line: u64 = 0
+    let layout_set: bool = false
+    let in_notes: bool = false
+    let notes_buf: Vec<str> = Vec.new<str>()
+    let in_chart: bool = false
+    let chart_line_no: u64 = 0
+    let chart: ChartData = ChartData { kind: "", title: "", cats: Vec.new<str>(), series_names: Vec.new<str>(), series_vals: Vec.new<Vec<f64>>() }
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let line_no: u64 = i + 1
+        i = i + 1
+        let trimmed: str = line.trim().clone()
+        if in_notes {
+            if trimmed == ":::" {
+                in_notes = false
+                let joined: str = ""
+                for nl in notes_buf.view_of() {
+                    if joined != "" {
+                        joined.push("\n")
+                    }
+                    joined.push(nl.clone())
+                }
+                notes_buf.clear()
+                if cur.notes != "" {
+                    cur.notes.push("\n")
+                }
+                cur.notes.push(joined)
+            } else {
+                notes_buf.push(line.clone())
+            }
+        } else if in_chart {
+            if trimmed.starts_with("```") {
+                in_chart = false
+                // Validate chart.
+                if chart.cats.is_empty() {
+                    errors.push(spec_error_new(.InvalidChartData, chart_line_no, 1, slide_no, "chart has no categories"))
+                }
+                if chart.kind == "pie" && chart.series_names.len() > 1 {
+                    errors.push(spec_error_new(.InvalidChartData, chart_line_no, 1, slide_no, "pie chart allows exactly one series"))
+                }
+                let si: u64 = 0
+                while si < chart.series_names.len() {
+                    if si < chart.series_vals.len() && chart.series_vals[si].len() != chart.cats.len() {
+                        errors.push(spec_error_new(.InvalidChartData, chart_line_no, 1, slide_no, "series '${chart.series_names[si]}' has ${chart.series_vals[si].len()} values but there are ${chart.cats.len()} categories".clone()))
+                    }
+                    si = si + 1
+                }
+                cur.chart = .Some(chart.clone())
+                cur.chart_right = slot_right
+                chart = ChartData { kind: "", title: "", cats: Vec.new<str>(), series_names: Vec.new<str>(), series_vals: Vec.new<Vec<f64>>() }
+            } else if trimmed.starts_with("categories:") {
+                let rest: str = trimmed[11..trimmed.len()].trim().clone()
+                for part in rest.split(",") {
+                    chart.cats.push(part.trim().clone())
+                }
+            } else if trimmed.starts_with("series ") || trimmed.starts_with("series:") || trimmed.starts_with("series\t") {
+                var_idx_chart(trimmed.clone(), line_no, slide_no, mut errors, mut chart)
+            } else if trimmed != "" {
+                errors.push(spec_error_new(.InvalidChartData, line_no, 1, slide_no, "unexpected chart line '$trimmed'".clone()))
+            }
+        } else if trimmed == "---" {
+            // End slide: flush validations.
+            flush_slide_checks(cur.clone(), slot_right, slot_line, title_line, subtitle_line, slide_no, mut errors)
+            spec.slides.push(cur.clone())
+            slide_no = slide_no + 1
+            cur = slide_spec_new(if spec.slides.is_empty() { "title" } else { "title-body" })
+            slot_right = false
+            slot_line = 0
+            title_line = 0
+            subtitle_line = 0
+            layout_set = false
+        } else if trimmed.starts_with("@") {
+            let body2: str = trimmed[1..trimmed.len()].clone()
+            let colon2: u64 = find_at(body2, ":", 0)
+            if colon2 == u64.MAX {
+                errors.push(spec_error_new(.SyntaxError, line_no, 1, slide_no, "malformed directive '$trimmed'".clone()))
+            } else {
+                let dname: str = body2[0..colon2].clone()
+                let dval: str = body2[colon2 + 1..body2.len()].trim().clone()
+                if dname == "layout" {
+                    if layout_set {
+                        errors.push(spec_error_new(.DuplicateKey, line_no, 1, slide_no, "duplicate @layout directive"))
+                    }
+                    layout_set = true
+                    if deck_layout_index(dval.clone()) == u64.MAX {
+                        let e: SpecError = spec_error_new(.UnknownLayout, line_no, 3, slide_no, "unknown layout '$dval'".clone())
+                        e.hint = "valid layouts: blank, title, title-body, two-column, section, title-only"
+                        errors.push(e)
+                    } else {
+                        cur.layout = dval.clone()
+                    }
+                } else if dname == "bg" {
+                    let (hex2, ecode2) = normalize_color(dval.clone(), spec.theme.clone())
+                    if ecode2 == 1 {
+                        errors.push(spec_error_new(.InvalidColor, line_no, 4, slide_no, "invalid color '$dval' (expected #RRGGBB or $$token)".clone()))
+                    } else if ecode2 == 2 {
+                        errors.push(spec_error_new(.UnknownThemeToken, line_no, 4, slide_no, "unknown theme token '$dval'".clone()))
+                    } else {
+                        cur.bg = hex2.clone()
+                    }
+                } else if dname == "slot" {
+                    if dval == "right" {
+                        slot_right = true
+                        slot_line = line_no
+                    } else if dval == "left" {
+                        slot_right = false
+                    } else {
+                        errors.push(spec_error_new(.SyntaxError, line_no, 6, slide_no, "invalid @slot value '$dval' (expected left or right)".clone()))
+                    }
+                } else {
+                    errors.push(spec_error_new(.UnknownDirective, line_no, 1, slide_no, "unknown directive '@$dname'".clone()))
+                }
+            }
+        } else if trimmed.starts_with("```chart") {
+            in_chart = true
+            chart_line_no = line_no
+            chart.kind = chart_kind_of(trimmed.clone())
+            chart.title = chart_title_of(trimmed.clone())
+            let kind_ok: bool = chart.kind == "bar" || chart.kind == "column" || chart.kind == "line" || chart.kind == "pie"
+            if !kind_ok {
+                errors.push(spec_error_new(.InvalidChartData, line_no, 8, slide_no, "unknown chart kind '${chart.kind}' (expected bar, column, line or pie)".clone()))
+            }
+        } else if trimmed == ":::notes" {
+            in_notes = true
+        } else if trimmed.starts_with("## ") {
+            subtitle_line = line_no
+            cur.subtitle_runs = parse_inline(trimmed[3..trimmed.len()].trim().clone(), mut errors, line_no, slide_no)
+        } else if trimmed.starts_with("# ") {
+            title_line = line_no
+            cur.title_runs = parse_inline(trimmed[2..trimmed.len()].trim().clone(), mut errors, line_no, slide_no)
+        } else if trimmed.starts_with("|") {
+            // Table: header + separator + rows.
+            let header: Vec<str> = split_cells(trimmed.clone())
+            let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+            // Next line must be the separator; peek via i.
+            if i < lines.len() && is_table_sep(lines[i].clone()) {
+                i = i + 1
+                while i < lines.len() && lines[i].trim().starts_with("|") {
+                    let row_line: str = lines[i].clone()
+                    let row_no: u64 = i + 1
+                    i = i + 1
+                    let cells: Vec<str> = split_cells(row_line.trim().clone())
+                    if cells.len() != header.len() {
+                        errors.push(spec_error_new(.RaggedTable, row_no, 1, slide_no, "table row has ${cells.len()} cells, expected ${header.len()}".clone()))
+                    } else {
+                        rows.push(cells)
+                    }
+                }
+                cur.table = .Some(TableData { headers: header.clone(), rows: rows })
+                cur.table_right = slot_right
+            } else {
+                errors.push(spec_error_new(.RaggedTable, line_no, 1, slide_no, "table header must be followed by a separator row like |---|---|"))
+            }
+        } else if trimmed.starts_with("![") {
+            cur.image = .Some(parse_image_line(trimmed.clone(), line_no, slide_no, mut errors))
+        } else if is_bullet(line.clone()) {
+            let indent: u64 = leading_spaces(line.clone())
+            let level: u64 = indent / 2
+            if level > 8 {
+                errors.push(spec_error_new(.BulletLevelTooDeep, line_no, 1, slide_no, "bullet level $level exceeds maximum 8".clone()))
+            }
+            let content: str = bullet_content(line.clone())
+            let ordered: bool = is_ordered_bullet(line.clone())
+            let para: ParaSpec = ParaSpec { level: level, ordered: ordered, runs: parse_inline(content.clone(), mut errors, line_no, slide_no) }
+            if cur.layout == "two-column" && slot_right {
+                cur.right_paras.push(para)
+            } else if cur.layout == "two-column" {
+                cur.left_paras.push(para)
+            } else {
+                cur.paras.push(para)
+            }
+        } else if trimmed == "" {
+            ()
+        } else {
+            let para2: ParaSpec = ParaSpec { level: 0, ordered: false, runs: parse_inline(trimmed.clone(), mut errors, line_no, slide_no) }
+            if cur.layout == "two-column" && slot_right {
+                cur.right_paras.push(para2)
+            } else if cur.layout == "two-column" {
+                cur.left_paras.push(para2)
+            } else {
+                cur.paras.push(para2)
+            }
+        }
+    }
+    if in_notes {
+        errors.push(spec_error_new(.SyntaxError, lines.len(), 1, slide_no, "unterminated :::notes block"))
+    }
+    if in_chart {
+        errors.push(spec_error_new(.SyntaxError, chart_line_no, 1, slide_no, "unterminated chart fence"))
+    }
+    flush_slide_checks(cur.clone(), slot_right, slot_line, title_line, subtitle_line, slide_no, mut errors)
+    spec.slides.push(cur.clone())
+    if errors.is_empty() {
+        .Ok(spec)
+    } else {
+        .Err(errors)
+    }
+}
+
+priv fn flush_slide_checks(cur: SlideSpec, slot_right: bool, slot_line: u64, title_line: u64, subtitle_line: u64, slide_no: u64, mut errors: Vec<SpecError>) {
+    if slot_right && cur.layout != "two-column" {
+        let e: SpecError = spec_error_new(.MissingPlaceholder, slot_line, 1, slide_no, "@slot: right requires @layout: two-column (this slide uses '${cur.layout}')".clone())
+        e.hint = "use @layout: two-column or remove @slot: right"
+        errors.push(e)
+    }
+    if title_line > 0 && !layout_has_title(cur.layout.clone()) {
+        let e2: SpecError = spec_error_new(.MissingPlaceholder, title_line, 1, slide_no, "# heading requires a layout with a title placeholder (this slide uses '${cur.layout}')".clone())
+        e2.hint = "valid layouts with titles: title, title-body, two-column, section, title-only"
+        errors.push(e2)
+    }
+    if subtitle_line > 0 && !layout_has_subtitle(cur.layout.clone()) {
+        let e3: SpecError = spec_error_new(.MissingPlaceholder, subtitle_line, 1, slide_no, "## subtitle requires @layout: title or section (this slide uses '${cur.layout}')".clone())
+        e3.hint = "use @layout: title or @layout: section for ## subtitles"
+        errors.push(e3)
+    }
+}
+
+priv fn var_idx_chart(line: str, line_no: u64, slide_no: u64, mut errors: Vec<SpecError>, mut chart: ChartData) {
+    // series "Name": 1, 2, 3  |  series Name: 1, 2, 3
+    let rest: str = line[6..line.len()].trim().clone()
+    let colon: u64 = find_at(rest, ":", 0)
+    if colon == u64.MAX {
+        errors.push(spec_error_new(.InvalidChartData, line_no, 1, slide_no, "malformed series line (expected series \"name\": values)"))
+        return
+    }
+    let name: str = rest[0..colon].trim().clone()
+    if name.starts_with("\"") && name.ends_with("\"") && name.len() >= 2 {
+        name = name[1..name.len() - 1].clone()
+    }
+    let vals_str: str = rest[colon + 1..rest.len()].clone()
+    let vals: Vec<f64> = Vec.new<f64>()
+    if vals_str.trim() != "" {
+        for part in vals_str.split(",") {
+            let p: str = part.trim().clone()
+            let v: f64 = try { std.num.parse_f64(p.clone())? } catch { _ => {
+                errors.push(spec_error_new(.InvalidChartData, line_no, 1, slide_no, "non-numeric chart value '$p'".clone()))
+                0.0
+            } }
+            vals.push(v)
+        }
+    }
+    chart.series_names.push(name.clone())
+    chart.series_vals.push(vals)
+}
+
+priv fn is_bullet(line: str) -> bool {
+    let indent: u64 = leading_spaces(line.clone())
+    if indent >= line.len() { return false }
+    let rest: str = line[indent..line.len()].clone()
+    rest.starts_with("- ") || rest.starts_with("* ") || is_ordered_bullet(line.clone())
+}
+
+priv fn is_ordered_bullet(line: str) -> bool {
+    let indent: u64 = leading_spaces(line.clone())
+    let rest: str = line[indent..line.len()].clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b >= 48 && b <= 57 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    i > 0 && i + 2 <= rest.len() && rest[i..i + 2] == ". "
+}
+
+priv fn bullet_content(line: str) -> str {
+    let indent: u64 = leading_spaces(line.clone())
+    let rest: str = line[indent..line.len()].clone()
+    if rest.starts_with("- ") || rest.starts_with("* ") {
+        return rest[2..rest.len()].clone()
+    }
+    // Numbered.
+    let i: u64 = 0
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b >= 48 && b <= 57 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i + 2 <= rest.len() && rest[i..i + 2] == ". " {
+        return rest[i + 2..rest.len()].clone()
+    }
+    rest
+}
+
+// ---- .deck.json (1:1 with DeckSpec IR) ----
+
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(str, JsonVal)>),
+}
+
+pub struct JsonParser {
+    pub text: str,
+    pub pos: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+priv fn jp_peek(p: JsonParser) -> u8 {
+    if p.pos >= p.text.len() { return 0 }
+    p.text.byte(p.pos)
+}
+
+priv fn jp_advance(move p: JsonParser) -> JsonParser {
+    if p.pos < p.text.len() {
+        let b: u8 = p.text.byte(p.pos)
+        p.pos = p.pos + 1
+        if b == 10 {
+            p.line = p.line + 1
+            p.col = 1
+        } else {
+            p.col = p.col + 1
+        }
+    }
+    p
+}
+
+priv fn jp_skip_ws(move p: JsonParser) -> JsonParser {
+    loop {
+        let b: u8 = jp_peek(p.clone())
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p = jp_advance(p.clone())
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn jp_error(p: JsonParser, msg: str) -> SpecError {
+    spec_error_new(.SyntaxError, p.line, p.col, 0, msg.clone())
+}
+
+priv fn jp_parse_string(move p: JsonParser) -> (str, JsonParser) fails { SpecError } {
+    // p at opening quote.
+    p = jp_advance(move p)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.text.len() { fail jp_error(p.clone(), "unterminated JSON string") }
+        let b: u8 = p.text.byte(p.pos)
+        if b == 34 {
+            p = jp_advance(move p)
+            break
+        }
+        if b == 92 {
+            p = jp_advance(move p)
+            if p.pos >= p.text.len() { fail jp_error(p.clone(), "unterminated JSON escape") }
+            let e: u8 = p.text.byte(p.pos)
+            p = jp_advance(move p)
+            if e == 110 {
+                out.push_byte(10)
+            } else if e == 116 {
+                out.push_byte(9)
+            } else if e == 114 {
+                out.push_byte(13)
+            } else if e == 34 {
+                out.push_byte(34)
+            } else if e == 92 {
+                out.push_byte(92)
+            } else if e == 47 {
+                out.push_byte(47)
+            } else if e == 98 {
+                out.push_byte(8)
+            } else if e == 102 {
+                out.push_byte(12)
+            } else if e == 117 {
+                // \uXXXX: decode BMP codepoint (surrogate pairs collapse to U+FFFD).
+                let cp: u32 = 0
+                let n: u64 = 0
+                while n < 4 {
+                    if p.pos >= p.text.len() { fail jp_error(p.clone(), "bad \\u escape") }
+                    let hb: u8 = p.text.byte(p.pos)
+                    let hv: u32 = if hb >= 48 && hb <= 57 { (hb - 48).to_u32() } else if hb >= 65 && hb <= 70 { (hb - 55).to_u32() } else if hb >= 97 && hb <= 102 { (hb - 87).to_u32() } else { fail jp_error(p.clone(), "bad \\u escape") }
+                    cp = cp * 16 + hv
+                    p = jp_advance(move p)
+                    n = n + 1
+                }
+                if cp >= 55296 && cp <= 57343 {
+                    cp = 65533
+                }
+                push_codepoint(mut out, cp)
+            } else {
+                fail jp_error(p.clone(), "invalid JSON escape")
+            }
+        } else {
+            out.push_byte(b)
+            p = jp_advance(move p)
+        }
+    }
+    let s: str = try { out.to_str()? } catch { std.Malformed { .. } => fail jp_error(p.clone(), "invalid UTF-8 in JSON string") }
+    (s, p)
+}
+
+priv fn jp_parse_value(move p: JsonParser) -> (JsonVal, JsonParser) fails { SpecError } {
+    p = jp_skip_ws(move p)
+    let b: u8 = jp_peek(p.clone())
+    if b == 34 {
+        let (s, p2) = jp_parse_string(move p)?
+        return (.Str(s), p2)
+    }
+    if b == 123 {
+        p = jp_advance(move p)
+        p = jp_skip_ws(move p)
+        let fields: Vec<(str, JsonVal)> = Vec.new<(str, JsonVal)>()
+        if jp_peek(p.clone()) == 125 {
+            return (.Obj(fields), jp_advance(move p))
+        }
+        loop {
+            p = jp_skip_ws(move p)
+            if jp_peek(p.clone()) != 34 { fail jp_error(p.clone(), "expected object key string") }
+            let (k, p2) = jp_parse_string(move p)?
+            p = jp_skip_ws(p2)
+            if jp_peek(p.clone()) != 58 { fail jp_error(p.clone(), "expected ':' after object key") }
+            p = jp_advance(move p)
+            let (v, p3) = jp_parse_value(move p)?
+            p = jp_skip_ws(p3)
+            fields.push((k.clone(), v))
+            let c: u8 = jp_peek(p.clone())
+            if c == 44 {
+                p = jp_advance(move p)
+            } else if c == 125 {
+                p = jp_advance(move p)
+                break
+            } else {
+                fail jp_error(p.clone(), "expected ',' or '}' in object")
+            }
+        }
+        return (.Obj(fields), p)
+    }
+    if b == 91 {
+        p = jp_advance(move p)
+        p = jp_skip_ws(move p)
+        let items: Vec<JsonVal> = Vec.new<JsonVal>()
+        if jp_peek(p.clone()) == 93 {
+            return (.Arr(items), jp_advance(move p))
+        }
+        loop {
+            let (v, p2) = jp_parse_value(move p)?
+            p = jp_skip_ws(p2)
+            items.push(v)
+            let c: u8 = jp_peek(p.clone())
+            if c == 44 {
+                p = jp_advance(move p)
+            } else if c == 93 {
+                p = jp_advance(move p)
+                break
+            } else {
+                fail jp_error(p.clone(), "expected ',' or ']' in array")
+            }
+        }
+        return (.Arr(items), p)
+    }
+    if b == 116 {
+        // true
+        let lit: str = "true"
+        if p.pos + 4 <= p.text.len() && p.text[p.pos..p.pos + 4] == lit {
+            let q: JsonParser = p.clone()
+            let n: u64 = 0
+            while n < 4 {
+                q = jp_advance(move q)
+                n = n + 1
+            }
+            return (.Bool(true), q)
+        }
+        fail jp_error(p.clone(), "invalid literal")
+    }
+    if b == 102 {
+        let lit2: str = "false"
+        if p.pos + 5 <= p.text.len() && p.text[p.pos..p.pos + 5] == lit2 {
+            let q2: JsonParser = p.clone()
+            let n2: u64 = 0
+            while n2 < 5 {
+                q2 = jp_advance(move q2)
+                n2 = n2 + 1
+            }
+            return (.Bool(false), q2)
+        }
+        fail jp_error(p.clone(), "invalid literal")
+    }
+    if b == 110 {
+        let lit3: str = "null"
+        if p.pos + 4 <= p.text.len() && p.text[p.pos..p.pos + 4] == lit3 {
+            let q3: JsonParser = p.clone()
+            let n3: u64 = 0
+            while n3 < 4 {
+                q3 = jp_advance(move q3)
+                n3 = n3 + 1
+            }
+            return (.Null, q3)
+        }
+        fail jp_error(p.clone(), "invalid literal")
+    }
+    // Number.
+    let start: u64 = p.pos
+    let q4: JsonParser = p.clone()
+    loop {
+        let c2: u8 = jp_peek(q4.clone())
+        let is_num: bool = (c2 >= 48 && c2 <= 57) || c2 == 45 || c2 == 43 || c2 == 46 || c2 == 101 || c2 == 69
+        if is_num {
+            q4 = jp_advance(move q4)
+        } else {
+            break
+        }
+    }
+    if q4.pos == start {
+        fail jp_error(p.clone(), "unexpected character in JSON")
+    }
+    let num_str: str = p.text[start..q4.pos].clone()
+    let v2: f64 = try { std.num.parse_f64(num_str.clone())? } catch { _ => fail jp_error(p.clone(), "invalid number '$num_str'".clone()) }
+    (.Num(v2), q4)
+}
+
+priv fn jobj_get(obj: Vec<(str, JsonVal)>, key: str) -> Option<JsonVal> {
+    for (k, v) in obj.view_of() {
+        if k == key {
+            return BufferedJsonVal(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn BufferedJsonVal(v: JsonVal) -> Option<JsonVal> {
+    .Some(v.clone())
+}
+
+priv fn jstr(v: JsonVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn jarr(v: JsonVal) -> Vec<JsonVal> {
+    match v {
+        .Arr(a) => a.clone(),
+        _ => Vec.new<JsonVal>(),
+    }
+}
+
+priv fn jobj(v: JsonVal) -> Vec<(str, JsonVal)> {
+    match v {
+        .Obj(o) => o.clone(),
+        _ => Vec.new<(str, JsonVal)>(),
+    }
+}
+
+priv fn runs_plain_list(items: Vec<JsonVal>) -> Vec<RunSpec> {
+    let out: Vec<RunSpec> = Vec.new<RunSpec>()
+    for it in items.view_of() {
+        out.push(run_plain(jstr(it.clone())))
+    }
+    out
+}
+
+priv fn json_runs_of(text: str) -> Vec<RunSpec> {
+    let errs: Vec<SpecError> = Vec.new<SpecError>()
+    parse_inline(text.clone(), mut errs, 0, 0)
+}
+
+pub fn parse_deck_json(text: str) -> Result<DeckSpec, Vec<SpecError>> {
+    let parser: JsonParser = JsonParser { text: text.clone(), pos: 0, line: 1, col: 1 }
+    let parsed: (JsonVal, JsonParser) = try { jp_parse_value(move parser)? } catch { e => return .Err([e.clone()]) }
+    let root: Vec<(str, JsonVal)> = jobj(parsed.0.clone())
+    let errors: Vec<SpecError> = Vec.new<SpecError>()
+    let spec: DeckSpec = deck_spec_new()
+    match jobj_get(root.clone(), "title") {
+        .Some(v) => spec.title = jstr(v.clone()),
+        .None => (),
+    }
+    match jobj_get(root.clone(), "author") {
+        .Some(v) => spec.author = jstr(v.clone()),
+        .None => (),
+    }
+    match jobj_get(root.clone(), "size") {
+        .Some(v) => {
+            let sz: str = jstr(v.clone())
+            if sz == "4:3" {
+                spec.wide = false
+            } else if sz == "16:9" || sz == "" {
+                spec.wide = true
+            } else {
+                errors.push(spec_error_new(.SyntaxError, 1, 1, 0, "invalid size '$sz' (expected 16:9 or 4:3)".clone()))
+            }
+        },
+        .None => (),
+    }
+    match jobj_get(root.clone(), "theme") {
+        .Some(tv) => {
+            let tobj: Vec<(str, JsonVal)> = jobj(tv.clone())
+            let fields: Vec<str> = ["bg", "fg", "accent", "accent2", "muted", "font_title", "font_body"]
+            for f in fields.view_of() {
+                if jobj_get(tobj.clone(), f.clone()) is .Some(fv) {
+                    let raw: str = jstr(fv.clone())
+                    if f == "font_title" {
+                        spec.theme.font_title = raw.clone()
+                    } else if f == "font_body" {
+                        spec.theme.font_body = raw.clone()
+                    } else {
+                        let (hex, ecode) = normalize_color(raw.clone(), spec.theme.clone())
+                        if ecode == 0 {
+                            if f == "bg" {
+                                spec.theme.bg = hex.clone()
+                            } else if f == "fg" {
+                                spec.theme.fg = hex.clone()
+                            } else if f == "accent" {
+                                spec.theme.accent = hex.clone()
+                            } else if f == "accent2" {
+                                spec.theme.accent2 = hex.clone()
+                            } else if f == "muted" {
+                                spec.theme.muted = hex.clone()
+                            }
+                        } else {
+                            errors.push(spec_error_new(if ecode == 1 { .InvalidColor } else { .UnknownThemeToken }, 1, 1, 0, "invalid theme $f value '$raw'".clone()))
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    let slide_no: u64 = 0
+    match jobj_get(root.clone(), "slides") {
+        .Some(sv) => {
+            for sitem in jarr(sv.clone()).view_of() {
+                slide_no = slide_no + 1
+                let sobj: Vec<(str, JsonVal)> = jobj(sitem.clone())
+                let slide: SlideSpec = slide_spec_new(if slide_no == 1 { "title" } else { "title-body" })
+                let slot_right: bool = false
+                match jobj_get(sobj.clone(), "layout") {
+                    .Some(v) => {
+                        let lname: str = jstr(v.clone())
+                        if lname != "" {
+                            if deck_layout_index(lname.clone()) == u64.MAX {
+                                let e: SpecError = spec_error_new(.UnknownLayout, 1, 1, slide_no, "unknown layout '$lname'".clone())
+                                e.hint = "valid layouts: blank, title, title-body, two-column, section, title-only"
+                                errors.push(e)
+                            } else {
+                                slide.layout = lname.clone()
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "slot") {
+                    .Some(v) => {
+                        if jstr(v.clone()) == "right" {
+                            slot_right = true
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "bg") {
+                    .Some(v) => {
+                        let raw2: str = jstr(v.clone())
+                        if raw2 != "" {
+                            let (hex2, ecode2) = normalize_color(raw2.clone(), spec.theme.clone())
+                            if ecode2 == 0 {
+                                slide.bg = hex2.clone()
+                            } else {
+                                errors.push(spec_error_new(if ecode2 == 1 { .InvalidColor } else { .UnknownThemeToken }, 1, 1, slide_no, "invalid @bg value '$raw2'".clone()))
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "title") {
+                    .Some(v) => slide.title_runs = json_runs_of(jstr(v.clone())),
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "subtitle") {
+                    .Some(v) => slide.subtitle_runs = json_runs_of(jstr(v.clone())),
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "notes") {
+                    .Some(v) => slide.notes = jstr(v.clone()),
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "bullets") {
+                    .Some(v) => {
+                        for b in jarr(v.clone()).view_of() {
+                            let bobj: Vec<(str, JsonVal)> = jobj(b.clone())
+                            let level: u64 = 0
+                            let ordered: bool = false
+                            let btext: str = ""
+                            match jobj_get(bobj.clone(), "level") {
+                                .Some(lv) => {
+                                    match lv.clone() {
+                                        .Num(n) => level = n.to_u64(),
+                                        _ => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                            match jobj_get(bobj.clone(), "ordered") {
+                                .Some(ov) => {
+                                    match ov.clone() {
+                                        .Bool(x) => ordered = x,
+                                        _ => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                            match jobj_get(bobj.clone(), "text") {
+                                .Some(tv2) => btext = jstr(tv2.clone()),
+                                .None => btext = jstr(b.clone()),
+                            }
+                            if level > 8 {
+                                errors.push(spec_error_new(.BulletLevelTooDeep, 1, 1, slide_no, "bullet level $level exceeds maximum 8".clone()))
+                            }
+                            let para: ParaSpec = ParaSpec { level: level, ordered: ordered, runs: json_runs_of(btext.clone()) }
+                            if slide.layout == "two-column" && slot_right {
+                                slide.right_paras.push(para)
+                            } else if slide.layout == "two-column" {
+                                slide.left_paras.push(para)
+                            } else {
+                                slide.paras.push(para)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "paragraphs") {
+                    .Some(v) => {
+                        for pitem in jarr(v.clone()).view_of() {
+                            let para3: ParaSpec = ParaSpec { level: 0, ordered: false, runs: json_runs_of(jstr(pitem.clone())) }
+                            if slide.layout == "two-column" && slot_right {
+                                slide.right_paras.push(para3)
+                            } else if slide.layout == "two-column" {
+                                slide.left_paras.push(para3)
+                            } else {
+                                slide.paras.push(para3)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "table") {
+                    .Some(v) => {
+                        let tobj2: Vec<(str, JsonVal)> = jobj(v.clone())
+                        let headers: Vec<str> = Vec.new<str>()
+                        let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+                        match jobj_get(tobj2.clone(), "headers") {
+                            .Some(hv) => {
+                                for h in jarr(hv.clone()).view_of() {
+                                    headers.push(jstr(h.clone()))
+                                }
+                            },
+                            .None => (),
+                        }
+                        match jobj_get(tobj2.clone(), "rows") {
+                            .Some(rv) => {
+                                for ritem in jarr(rv.clone()).view_of() {
+                                    let row: Vec<str> = Vec.new<str>()
+                                    for c in jarr(ritem.clone()).view_of() {
+                                        row.push(jstr(c.clone()))
+                                    }
+                                    if row.len() != headers.len() {
+                                        errors.push(spec_error_new(.RaggedTable, 1, 1, slide_no, "table row has ${row.len()} cells, expected ${headers.len()}".clone()))
+                                    }
+                                    rows.push(row)
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !headers.is_empty() {
+                            slide.table = .Some(TableData { headers: headers.clone(), rows: rows })
+                            slide.table_right = slot_right
+                        }
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "chart") {
+                    .Some(v) => {
+                        let cobj: Vec<(str, JsonVal)> = jobj(v.clone())
+                        let chart: ChartData = ChartData { kind: "column", title: "", cats: Vec.new<str>(), series_names: Vec.new<str>(), series_vals: Vec.new<Vec<f64>>() }
+                        match jobj_get(cobj.clone(), "kind") {
+                            .Some(kv) => chart.kind = jstr(kv.clone()),
+                            .None => (),
+                        }
+                        match jobj_get(cobj.clone(), "title") {
+                            .Some(tv3) => chart.title = jstr(tv3.clone()),
+                            .None => (),
+                        }
+                        match jobj_get(cobj.clone(), "categories") {
+                            .Some(cv) => {
+                                for c in jarr(cv.clone()).view_of() {
+                                    chart.cats.push(jstr(c.clone()))
+                                }
+                            },
+                            .None => (),
+                        }
+                        match jobj_get(cobj.clone(), "series") {
+                            .Some(sv2) => {
+                                for sitem2 in jarr(sv2.clone()).view_of() {
+                                    let sobj2: Vec<(str, JsonVal)> = jobj(sitem2.clone())
+                                    let sname: str = ""
+                                    let svals: Vec<f64> = Vec.new<f64>()
+                                    match jobj_get(sobj2.clone(), "name") {
+                                        .Some(nv) => sname = jstr(nv.clone()),
+                                        .None => (),
+                                    }
+                                    match jobj_get(sobj2.clone(), "values") {
+                                        .Some(vv) => {
+                                            for nitem in jarr(vv.clone()).view_of() {
+                                                match nitem.clone() {
+                                                    .Num(n2) => svals.push(n2),
+                                                    _ => svals.push(0.0),
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                    chart.series_names.push(sname.clone())
+                                    chart.series_vals.push(svals)
+                                }
+                            },
+                            .None => (),
+                        }
+                        if chart.kind == "pie" && chart.series_names.len() > 1 {
+                            errors.push(spec_error_new(.InvalidChartData, 1, 1, slide_no, "pie chart allows exactly one series"))
+                        }
+                        let csi: u64 = 0
+                        while csi < chart.series_names.len() {
+                            if csi < chart.series_vals.len() && chart.series_vals[csi].len() != chart.cats.len() {
+                                errors.push(spec_error_new(.InvalidChartData, 1, 1, slide_no, "series '${chart.series_names[csi]}' length does not match categories".clone()))
+                            }
+                            csi = csi + 1
+                        }
+                        slide.chart = .Some(chart.clone())
+                        slide.chart_right = slot_right
+                    },
+                    .None => (),
+                }
+                match jobj_get(sobj.clone(), "image") {
+                    .Some(v) => {
+                        let iobj: Vec<(str, JsonVal)> = jobj(v.clone())
+                        let img: ImageData = ImageData { source: "", fit: "contain", bytes: Vec.new<u8>(), ext: "", x_emu: 0, y_emu: 0, w_emu: 0, h_emu: 0 }
+                        match jobj_get(iobj.clone(), "path") {
+                            .Some(pv) => img.source = jstr(pv.clone()),
+                            .None => (),
+                        }
+                        let fields2: Vec<str> = ["x", "y", "w", "h"]
+                        for f2 in fields2.view_of() {
+                            if jobj_get(iobj.clone(), f2.clone()) is .Some(fv2) {
+                                let (emu, ok2) = parse_unit_emu(jstr(fv2.clone()))
+                                if !ok2 {
+                                    errors.push(spec_error_new(.InvalidUnit, 1, 1, slide_no, "invalid unit for image $f2".clone()))
+                                } else if f2 == "x" {
+                                    img.x_emu = emu
+                                } else if f2 == "y" {
+                                    img.y_emu = emu
+                                } else if f2 == "w" {
+                                    img.w_emu = emu
+                                } else {
+                                    img.h_emu = emu
+                                }
+                            }
+                        }
+                        match jobj_get(iobj.clone(), "fit") {
+                            .Some(fv3) => img.fit = jstr(fv3.clone()),
+                            .None => (),
+                        }
+                        if img.source != "" {
+                            slide.image = .Some(img.clone())
+                        }
+                    },
+                    .None => (),
+                }
+                // Layout placeholder checks (span-less for JSON: slide number carried).
+                if slot_right && slide.layout != "two-column" {
+                    errors.push(spec_error_new(.MissingPlaceholder, 1, 1, slide_no, "@slot right requires two-column layout"))
+                }
+                if !slide.title_runs.is_empty() && !layout_has_title(slide.layout.clone()) {
+                    errors.push(spec_error_new(.MissingPlaceholder, 1, 1, slide_no, "title requires a layout with a title placeholder (uses '${slide.layout}')".clone()))
+                }
+                if !slide.subtitle_runs.is_empty() && !layout_has_subtitle(slide.layout.clone()) {
+                    errors.push(spec_error_new(.MissingPlaceholder, 1, 1, slide_no, "subtitle requires title or section layout (uses '${slide.layout}')".clone()))
+                }
+                spec.slides.push(slide.clone())
+            }
+        },
+        .None => (),
+    }
+    if spec.slides.is_empty() {
+        errors.push(spec_error_new(.SyntaxError, 1, 1, 0, "deck JSON has no slides"))
+    }
+    if errors.is_empty() {
+        .Ok(spec)
+    } else {
+        .Err(errors)
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34 {
+            b.push_str("\\\"")
+        } else if c == 92 {
+            b.push_str("\\\\")
+        } else if c == 10 {
+            b.push_str("\\n")
+        } else if c == 13 {
+            b.push_str("\\r")
+        } else if c == 9 {
+            b.push_str("\\t")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn runs_to_plain(runs: Vec<RunSpec>) -> str {
+    let out: str = ""
+    for r in runs.view_of() {
+        if r.bold {
+            out.push("**${r.text}**")
+        } else if r.italic {
+            out.push("*${r.text}*")
+        } else if r.mono {
+            out.push("`${r.text}`")
+        } else {
+            out.push(r.text.clone())
+        }
+    }
+    out.clone()
+}
+
+pub fn deck_spec_to_json(spec: DeckSpec) -> str {
+    let out: str = "{"
+    if spec.title != "" {
+        out.push("\"title\":\"${json_escape(spec.title.clone())}\",")
+    }
+    if spec.author != "" {
+        out.push("\"author\":\"${json_escape(spec.author.clone())}\",")
+    }
+    out.push("\"size\":\"${if spec.wide { "16:9" } else { "4:3" }}\",")
+    out.push("\"theme\":{\"bg\":\"#${spec.theme.bg}\",\"fg\":\"#${spec.theme.fg}\",\"accent\":\"#${spec.theme.accent}\",\"accent2\":\"#${spec.theme.accent2}\",\"muted\":\"#${spec.theme.muted}\",\"font_title\":\"${json_escape(spec.theme.font_title.clone())}\",\"font_body\":\"${json_escape(spec.theme.font_body.clone())}\"},")
+    out.push("\"slides\":[")
+    let first_slide: bool = true
+    for slide in spec.slides.view_of() {
+        if !first_slide {
+            out.push(",")
+        }
+        first_slide = false
+        out.push("{")
+        out.push("\"layout\":\"${json_escape(slide.layout.clone())}\"".clone())
+        if slide.bg != "" {
+            out.push(",\"bg\":\"#${slide.bg}\"")
+        }
+        let title_text: str = runs_to_plain(slide.title_runs.clone())
+        if title_text != "" {
+            out.push(",\"title\":\"${json_escape(title_text.clone())}\"")
+        }
+        let sub_text: str = runs_to_plain(slide.subtitle_runs.clone())
+        if sub_text != "" {
+            out.push(",\"subtitle\":\"${json_escape(sub_text.clone())}\"")
+        }
+        let paras_all: Vec<ParaSpec> = Vec.new<ParaSpec>()
+        for p in slide.paras.view_of() {
+            paras_all.push(p.clone())
+        }
+        for p in slide.left_paras.view_of() {
+            paras_all.push(p.clone())
+        }
+        for p in slide.right_paras.view_of() {
+            paras_all.push(p.clone())
+        }
+        if !paras_all.is_empty() {
+            out.push(",\"bullets\":[")
+            let fb: bool = true
+            for p in paras_all.view_of() {
+                if !fb {
+                    out.push(",")
+                }
+                fb = false
+                out.push("{\"level\":${p.level},\"ordered\":${p.ordered},\"text\":\"${json_escape(runs_to_plain(p.runs.clone()))}\"}")
+            }
+            out.push("]")
+        }
+        if slide.notes != "" {
+            out.push(",\"notes\":\"${json_escape(slide.notes.clone())}\"")
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out.clone()
+}
