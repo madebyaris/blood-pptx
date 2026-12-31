@@ -38,5 +38,5 @@ All signatures below were checked with `blood map/show` on Blood 0.0.28
 | Op (streaming path) | Peak RSS |
 |---|---:|
 | open / extract_text / edit_one_run / save | 15.8 MB |
-| create (`gen-create`, in-memory archive while authoring) | ~833 MB — **miss**: the v0.1 `zip.Archive` accumulates media parts in RAM during authoring; streaming applies to open/edit/save of existing decks |
-| preview_1 (in-memory archive + picture decode) | ~811 MB — **miss**: preview decodes via the in-memory archive; a streaming preview would need `needs { std.sys.Fs }` propagated through the public render API |
+| create (`bppt gen-create` / `bppt new` with file-backed images) | 19.4 MB — media registered file-backed (`register_file_media`: streaming CRC in 64 KiB chunks) and streamed into the ZIP at save; slide XML parts are small and held in the archive |
+| preview_1 (`bppt preview` PNG path) | 19.8 MB — `render_slide_png_fs` preloads only the requested slide's pictures (from the stream file when the deck was opened streaming); the original public render API is unchanged |
