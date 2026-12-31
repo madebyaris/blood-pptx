@@ -454,6 +454,7 @@ priv fn sink_push_pt(mut d: std.bytes.Bytes, ox: f64, oy: f64, scale: f64, skew:
     d.push_str(blood_pptx.fmt_f64(px))
     d.push_byte(32u8)
     d.push_str(blood_pptx.fmt_f64(py))
+    d.push_byte(32u8)
 }
 
 impl text.font.OutlineSink for PathSink {
@@ -550,8 +551,7 @@ pub fn label_width(face: text.font.Face, s: str, size_px: f64) -> f64 {
 
 pub fn append_label_svg(mut out: std.bytes.Bytes, text: str, cx: f64, baseline_y: f64, size_px: f64, color: blood_pptx.RgbColor, face: text.font.Face, semantic: bool) -> () fails { blood_pptx.PptxError } {
     let _ = color
-    let size_pt = size_px / 12700.0
-    let font = blood_pptx.FontStyle { size_pt: .Some(size_pt) }
+    let font = blood_pptx.FontStyle { size_pt: .Some(size_px) }
     let tf = blood_pptx.TextFrame {
         paragraphs: [blood_pptx.Paragraph { runs: [blood_pptx.Run { text: text.clone(), font: font.clone() }] }],
         word_wrap: false,
