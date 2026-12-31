@@ -185,20 +185,15 @@ pub fn opc_load_rels(archive: zip.Archive, source_uri: str) -> Vec<Rel> fails { 
     let rp = rels_path_for(source_uri.clone())
     match opc_get(archive, rp.clone())? {
         .Some(bytes) => {
-            let doc = XmlDoc.parse_part(bytes.view_of(), rp.clone())?
-            for chr in doc.root.children {
-                match chr {
-                    .Element(c) => {
-                        if c.named("Relationship") {
-                            out.push(Rel {
-                                id: c.get_attr("Id") ?? "",
-                                typ: c.get_attr("Type") ?? "",
-                                target: c.get_attr("Target") ?? "",
-                                target_mode: c.get_attr("TargetMode") ?? ""
-                            })
-                        }
-                    }
-                    _ => {}
+            let doc = ArenaDoc.parse_part(bytes, rp.clone())?
+            for child in arena_children(doc, doc.root) {
+                if doc.nodes.at(child).kind is .Element && node_named(doc, child, "Relationship") {
+                    out.push(Rel {
+                        id: arena_get_attr(doc, child, "Id") ?? "",
+                        typ: arena_get_attr(doc, child, "Type") ?? "",
+                        target: arena_get_attr(doc, child, "Target") ?? "",
+                        target_mode: arena_get_attr(doc, child, "TargetMode") ?? ""
+                    })
                 }
             }
             out
@@ -263,9 +258,9 @@ pub fn rel_find_by_type(rels: [Rel], typ: str) -> Option<Rel> {
     .None
 }
 
-priv fn ct_load(archive: zip.Archive) -> XmlDoc fails { PptxError } {
+priv fn ct_load(archive: zip.Archive) -> ArenaDoc fails { PptxError } {
     match opc_get(archive, "[Content_Types].xml")? {
-        .Some(bytes) => XmlDoc.parse_part(bytes.view_of(), "[Content_Types].xml")?,
+        .Some(bytes) => ArenaDoc.parse_part(bytes, "[Content_Types].xml")?,
         .None => fail PptxError.MissingPart { uri: "[Content_Types].xml" }
     }
 }
@@ -276,16 +271,13 @@ pub fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails {
     let ov: Map<str, bool> = Map.new<str, bool>()
     let de: Map<str, bool> = Map.new<str, bool>()
     let doc = ct_load(archive)?
-    for chr in doc.root.children {
-        match chr {
-            .Element(c) => {
-                if c.named("Override") {
-                    ov.insert(c.get_attr("PartName") ?? "", true)
-                } else if c.named("Default") {
-                    de.insert(std.text.ascii_lower_str(c.get_attr("Extension") ?? ""), true)
-                }
+    for child in arena_children(doc, doc.root) {
+        if doc.nodes.at(child).kind is .Element {
+            if node_named(doc, child, "Override") {
+                ov.insert(arena_get_attr(doc, child, "PartName") ?? "", true)
+            } else if node_named(doc, child, "Default") {
+                de.insert(std.text.ascii_lower_str(arena_get_attr(doc, child, "Extension") ?? ""), true)
             }
-            _ => {}
         }
     }
     (ov, de)
@@ -305,24 +297,15 @@ pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type
     }
     let doc = ct_load(archive)?
     let want = "/$part_uri"
-    for chr in doc.root.children {
-        let matched = false
-        match chr {
-            .Element(c) => {
-                if c.named("Override") && (c.get_attr("PartName") ?? "") == want {
-                    matched = true
-                }
-            }
-            _ => {}
-        }
-        if matched {
+    for child in arena_children(doc, doc.root) {
+        if doc.nodes.at(child).kind is .Element && node_named(doc, child, "Override") && (arena_get_attr(doc, child, "PartName") ?? "") == want {
             return
         }
     }
     let e = XmlElem.new("Override")
     e.set_attr("PartName", want)
     e.set_attr("ContentType", content_type.clone())
-    doc.root.append_elem(e)
+    let _ = arena_import_elem(mut doc, doc.root, e)
     opc_put(mut archive, "[Content_Types].xml", doc.to_bytes().view_of(), .Deflated)?
 }
 
@@ -337,24 +320,15 @@ pub fn opc_ensure_default(mut archive: zip.Archive, ext: str, content_type: str)
         .None => {}
     }
     let doc = ct_load(archive)?
-    for chr in doc.root.children {
-        let matched = false
-        match chr {
-            .Element(c) => {
-                if c.named("Default") && std.text.eq_ignore_ascii_case(c.get_attr("Extension") ?? "", ext.clone()) {
-                    matched = true
-                }
-            }
-            _ => {}
-        }
-        if matched {
+    for child in arena_children(doc, doc.root) {
+        if doc.nodes.at(child).kind is .Element && node_named(doc, child, "Default") && std.text.eq_ignore_ascii_case(arena_get_attr(doc, child, "Extension") ?? "", ext.clone()) {
             return
         }
     }
     let e = XmlElem.new("Default")
     e.set_attr("Extension", ext.clone())
     e.set_attr("ContentType", content_type.clone())
-    doc.root.append_elem(e)
+    let _ = arena_import_elem(mut doc, doc.root, e)
     opc_put(mut archive, "[Content_Types].xml", doc.to_bytes().view_of(), .Deflated)?
 }
 

@@ -112,6 +112,15 @@ pub fn ArenaDoc.empty() -> ArenaDoc {
     }
 }
 
+/// Fresh arena holding a single empty root element (builder fallback).
+pub fn arena_doc_with_root(root_name: str) -> ArenaDoc {
+    let doc = ArenaDoc.empty()
+    doc.has_decl = true
+    let root = arena_import_elem(mut doc, NodeId { raw: NO_IDX }, XmlElem.new(root_name.clone()))
+    doc.root = root
+    doc
+}
+
 priv fn span_of(start: u64, end: u64) -> Span {
     Span { start: start.to_u32(), len: (end - start).to_u32() }
 }

@@ -415,7 +415,7 @@ priv fn run_replace(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         .None => .None
     }
-    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+    let prs = try { blood_pptx.Presentation.open_streaming(path.clone())? } catch { e => {
         std.sys.Stdio.eprintln("bppt replace-text: $e")
         return 1u8
     } }
