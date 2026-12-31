@@ -1,0 +1,33 @@
+namespace blood_pptx_examples.extract_text
+
+priv fn run(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { blood_pptx.PptxError } {
+    let prs = blood_pptx.Presentation.open(path.clone())?
+    std.sys.Stdio.write_out("$path: ${prs.slide_count()} slide(s)\n") ?? ()
+    let texts = prs.extract_text(true)?
+    for t in texts {
+        std.sys.Stdio.write_out("== Slide ${t.slide_index + 1u64} ==\n") ?? ()
+        match t.title {
+            .Some(title) => std.sys.Stdio.write_out("$title\n") ?? (),
+            .None => {}
+        }
+        for b in t.blocks {
+            std.sys.Stdio.write_out("$b\n") ?? ()
+        }
+        match t.notes {
+            .Some(n) => std.sys.Stdio.write_out("Notes: $n\n") ?? (),
+            .None => {}
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let path = if args.len() > 0u64 { args[0].clone() } else { "create_deck.pptx" }
+    try {
+        run(path.clone())?
+        0u8
+    } catch { e => {
+        std.sys.Stdio.eprintln("extract_text: $e")
+        1u8
+    } }
+}

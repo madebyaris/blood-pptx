@@ -31,7 +31,7 @@ pub struct LineStyle {
     pub dashed: bool = false
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct CropRect {
     pub left: f64
     pub top: f64
@@ -108,7 +108,7 @@ pub fn parse_xfrm(xfrm: XmlElem) -> (Rect, bool, bool) {
     (rect, flip_h, flip_v)
 }
 
-pub fn build_xfrm(rect: Rect, flip_h: bool, flip_v: bool) -> XmlElem {
+priv fn build_xfrm(rect: Rect, flip_h: bool, flip_v: bool) -> XmlElem {
     let xfrm = XmlElem.new("a:xfrm")
     if rect.rotation_deg != 0.0 {
         xfrm.set_attr("rot", "${(rect.rotation_deg * 60000.0).to_i64()}")

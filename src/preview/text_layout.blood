@@ -1,5 +1,6 @@
 namespace blood_pptx.preview
 
+@derive(Copy)
 pub struct PxRect {
     pub x: f64
     pub y: f64
@@ -7,6 +8,7 @@ pub struct PxRect {
     pub h: f64
 }
 
+@derive(Copy)
 pub struct LayoutCtx {
     pub sx: f64
     pub sy: f64
