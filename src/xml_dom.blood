@@ -1,0 +1,396 @@
+namespace blood_pptx
+
+/// One XML attribute. `name` is the qualified name as written (`r:id`, `xmlns:p`).
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+/// A node in a parsed XML tree. Unknown elements, comments, CDATA, processing
+/// instructions and declarations are preserved so untouched parts of a `.pptx`
+/// round-trip losslessly.
+pub enum XmlNode {
+    Element(XmlElem)
+    Text(str)
+    Raw(str)
+}
+
+/// An XML element with its original qualified name and attribute order.
+pub struct XmlElem {
+    pub name: str
+    pub attrs: Vec<XmlAttr>
+    pub children: Vec<XmlNode>
+}
+
+/// A parsed XML document: optional `<?xml ...?>` declaration, raw prolog/epilog
+/// fragments (DOCTYPE, comments, PIs outside the root), and the root element.
+pub struct XmlDoc {
+    pub root: XmlElem
+    pub has_decl: bool
+    pub prolog: Vec<str>
+    pub epilog: Vec<str>
+}
+
+pub fn XmlElem.new(name: str) -> XmlElem {
+    XmlElem { name: name.clone(), attrs: Vec.new<XmlAttr>(), children: Vec.new<XmlNode>() }
+}
+
+/// Local part of a qualified name (`p:sp` -> `sp`, `sp` -> `sp`).
+pub fn qn_local(name: str) -> str {
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name[i..i + 1] == ":" {
+            return name[i + 1..].clone()
+        }
+        i += 1
+    }
+    name.clone()
+}
+
+/// Prefix of a qualified name, or `""` when there is none.
+pub fn qn_prefix(name: str) -> str {
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name[i..i + 1] == ":" {
+            return name[0..i].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn XmlElem.local(e: XmlElem) -> str {
+    qn_local(e.name)
+}
+
+pub fn XmlElem.named(e: XmlElem, local: str) -> bool {
+    qn_local(e.name) == local
+}
+
+pub fn XmlElem.get_attr(e: XmlElem, name: str) -> Option<str> {
+    for a in e.attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+/// Attribute lookup by local name (prefix-insensitive), e.g. `get_attr_local(e, "id")`
+/// finds both `id` and `r:id` style attributes whose local part matches.
+pub fn XmlElem.get_attr_local(e: XmlElem, local: str) -> Option<str> {
+    for a in e.attrs {
+        if qn_local(a.name) == local {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn XmlElem.set_attr(mut e: XmlElem, name: str, value: str) {
+    for idx in 0u64..e.attrs.len() {
+        if e.attrs[idx].name == name {
+            e.attrs[idx].value = value.clone()
+            return
+        }
+    }
+    e.attrs.push(XmlAttr { name: name.clone(), value: value.clone() })
+}
+
+pub fn XmlElem.remove_attr(mut e: XmlElem, name: str) -> bool {
+    let idx: u64 = 0u64
+    while idx < e.attrs.len() {
+        if e.attrs[idx].name == name {
+            let _ = e.attrs.try_remove(idx)
+            return true
+        }
+        idx += 1
+    }
+    false
+}
+
+pub fn XmlElem.append(mut e: XmlElem, node: XmlNode) {
+    e.children.push(node.clone())
+}
+
+pub fn XmlElem.append_elem(mut e: XmlElem, child: XmlElem) {
+    e.children.push(.Element(child.clone()))
+}
+
+pub fn XmlElem.child_index(e: XmlElem, local: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.children.len() {
+        match e.children[i] {
+            .Element(c) => {
+                if qn_local(c.name) == local {
+                    return .Some(i)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// First direct child element with this local name (cloned).
+pub fn XmlElem.find(e: XmlElem, local: str) -> Option<XmlElem> {
+    match e.child_index(local) {
+        .Some(i) => match e.children[i] {
+            .Element(c) => .Some(c.clone()),
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// All direct child elements with this local name (cloned, in order).
+pub fn XmlElem.find_all(e: XmlElem, local: str) -> Vec<XmlElem> {
+    let out: Vec<XmlElem> = Vec.new<XmlElem>()
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if qn_local(c.name) == local {
+                    out.push(c.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Concatenated text of all descendant `Text` nodes (comments/CDATA excluded).
+pub fn XmlElem.text_content(e: XmlElem) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_text(e, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn collect_text(e: XmlElem, mut out: std.bytes.Bytes) {
+    for chr in e.children {
+        match chr {
+            .Text(t) => out.push_str(t.clone()),
+            .Element(c) => collect_text(c.clone(), mut out),
+            .Raw(_) => {}
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Decl
+    Start
+    Empty
+    End
+    Text
+    Raw
+}
+
+priv struct FlatTok {
+    priv kind: TokKind
+    priv name: str
+    priv attrs: Vec<XmlAttr>
+    priv text: str
+}
+
+priv fn collect_attrs(token: xml.Token, buf: [u8], mut out: Vec<XmlAttr>) {
+    let it = token.attrs(buf)
+    loop {
+        let .Some(a) = it.next(buf) else { break }
+        out.push(XmlAttr {
+            name: std.text.from_utf8_lossy(a.qualified(buf)),
+            value: a.value(buf)
+        })
+    }
+}
+
+priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
+    let toks: Vec<FlatTok> = Vec.new<FlatTok>()
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    loop {
+        let step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: part.clone(), err: e } }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => toks.push(FlatTok { kind: .Decl, name: "", attrs: Vec.new<XmlAttr>(), text: std.text.from_utf8_lossy(token.qualified(buf)) }),
+                    .StartTag | .EmptyTag => {
+                        let attrs: Vec<XmlAttr> = Vec.new<XmlAttr>()
+                        collect_attrs(token, buf, mut attrs)
+                        toks.push(FlatTok {
+                            kind: if token.kind is .EmptyTag { .Empty } else { .Start },
+                            name: std.text.from_utf8_lossy(token.qualified(buf)),
+                            attrs: move attrs,
+                            text: ""
+                        })
+                    }
+                    .EndTag => toks.push(FlatTok { kind: .End, name: std.text.from_utf8_lossy(token.qualified(buf)), attrs: Vec.new<XmlAttr>(), text: "" }),
+                    .Text => toks.push(FlatTok { kind: .Text, name: "", attrs: Vec.new<XmlAttr>(), text: xml.decode(token.content(buf)) }),
+                    .Comment | .Cdata => toks.push(FlatTok { kind: .Raw, name: "", attrs: Vec.new<XmlAttr>(), text: std.text.from_utf8_lossy(buf[token.start..token.end]) }),
+                    .Pi => {
+                        let raw = std.text.from_utf8_lossy(buf[token.start..token.end])
+                        if raw.starts_with("<?xml") {
+                            toks.push(FlatTok { kind: .Decl, name: "", attrs: Vec.new<XmlAttr>(), text: raw })
+                        } else {
+                            toks.push(FlatTok { kind: .Raw, name: "", attrs: Vec.new<XmlAttr>(), text: raw })
+                        }
+                    }
+                }
+            }
+            .NeedMore => break
+            .Eof => break
+        }
+    }
+    toks
+}
+
+priv fn build_subtree(toks: [FlatTok], pos: u64, part: str) -> (XmlElem, u64) fails { PptxError } {
+    let t0 = toks[pos].clone()
+    let elem = XmlElem { name: t0.name.clone(), attrs: t0.attrs.clone(), children: Vec.new<XmlNode>() }
+    if t0.kind is .Empty {
+        return (move elem, pos + 1u64)
+    }
+    let p = pos + 1u64
+    loop {
+        if p >= toks.len() {
+            fail PptxError.InvalidPart { uri: part.clone(), reason: "unclosed element ${t0.name}" }
+        }
+        let t = toks[p].clone()
+        match t.kind {
+            .End => {
+                if qn_local(t.name) != qn_local(t0.name) {
+                    fail PptxError.InvalidPart { uri: part.clone(), reason: "mismatched end tag ${t.name} for ${t0.name}" }
+                }
+                return (move elem, p + 1u64)
+            }
+            .Start | .Empty => {
+                let (child, np) = build_subtree(toks, p, part.clone())?
+                elem.children.push(.Element(child))
+                p = np
+            }
+            .Text => {
+                elem.children.push(.Text(t.text.clone()))
+                p += 1u64
+            }
+            .Raw => {
+                elem.children.push(.Raw(t.text.clone()))
+                p += 1u64
+            }
+            .Decl => {
+                elem.children.push(.Raw(t.text.clone()))
+                p += 1u64
+            }
+        }
+    }
+}
+
+pub fn XmlDoc.parse(data: [u8]) -> XmlDoc fails { PptxError } {
+    XmlDoc.parse_part(data, "")?
+}
+
+pub fn XmlDoc.parse_part(data: [u8], part: str) -> XmlDoc fails { PptxError } {
+    let src: [u8] = data
+    if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        src = data[3..]
+    }
+    let toks = tokenize(src, part.clone())?
+    let doc = XmlDoc { root: XmlElem.new(""), has_decl: false, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
+    let p: u64 = 0u64
+    let root_found = false
+    while p < toks.len() {
+        let t = toks[p].clone()
+        match t.kind {
+            .Decl => {
+                doc.has_decl = true
+                p += 1u64
+            }
+            .Raw => {
+                if root_found {
+                    doc.epilog.push(t.text.clone())
+                } else {
+                    doc.prolog.push(t.text.clone())
+                }
+                p += 1u64
+            }
+            .Text => {
+                if !is_all_space(t.text.clone()) {
+                    fail PptxError.InvalidPart { uri: part.clone(), reason: "character data outside root element" }
+                }
+                p += 1u64
+            }
+            .Start | .Empty => {
+                if root_found {
+                    fail PptxError.InvalidPart { uri: part.clone(), reason: "multiple root elements" }
+                }
+                let (root, np) = build_subtree(toks.view_of(), p, part.clone())?
+                doc.root = move root
+                root_found = true
+                p = np
+            }
+            .End => {
+                fail PptxError.InvalidPart { uri: part.clone(), reason: "unexpected end tag ${t.name}" }
+            }
+        }
+    }
+    if !root_found {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "no root element" }
+    }
+    doc
+}
+
+priv fn is_all_space(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn serialize_elem(e: XmlElem, mut out: std.bytes.Bytes) {
+    out.push_byte(60u8)
+    out.push_str(e.name.clone())
+    for a in e.attrs {
+        out.push_byte(32u8)
+        out.push_str(a.name.clone())
+        out.push_str("=\"")
+        xml.escape_attr(mut out, a.value.clone())
+        out.push_byte(34u8)
+    }
+    if e.children.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte(62u8)
+    for chr in e.children {
+        match chr {
+            .Element(c) => serialize_elem(c.clone(), mut out),
+            .Text(t) => xml.escape_text(mut out, t.clone()),
+            .Raw(r) => out.push_str(r.clone())
+        }
+    }
+    out.push_str("</")
+    out.push_str(e.name.clone())
+    out.push_byte(62u8)
+}
+
+pub fn XmlDoc.to_bytes(doc: XmlDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if doc.has_decl {
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    }
+    for r in doc.prolog {
+        out.push_str(r.clone())
+    }
+    serialize_elem(doc.root.clone(), mut out)
+    for r in doc.epilog {
+        out.push_str(r.clone())
+    }
+    out.into_vec()
+}
+

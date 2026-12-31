@@ -1,0 +1,5 @@
+namespace blood_pptx_examples.create_deck
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    0u8
+}

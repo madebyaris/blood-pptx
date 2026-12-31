@@ -1,0 +1,11 @@
+/// `bppt` command line tool for blood-pptx. Capabilities are limited to file and
+/// terminal access; there is deliberately no `.Process` capability, so the compiler
+/// rejects any attempt to spawn an external program.
+Package {
+    name: "bppt"
+    entry: "bppt.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "blood_pptx", source: .Path { path: ".." }, caps: [] }
+    ]
+}

@@ -1,0 +1,114 @@
+namespace blood_pptx
+
+/// English Metric Units (914,400 EMU = 1 inch; 12,700 EMU = 1 pt; 360,000 EMU = 1 cm).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Emu { pub raw: i64 }
+
+pub const EMU_PER_INCH: i64 = 914_400
+pub const EMU_PER_PT: i64 = 12_700
+pub const EMU_PER_CM: i64 = 360_000
+pub const EMU_PER_PX_96DPI: i64 = 9_525
+
+pub const SLIDE_W_16_9: Emu = Emu { raw: 12_192_000 }
+pub const SLIDE_H_16_9: Emu = Emu { raw: 6_858_000 }
+pub const SLIDE_W_4_3: Emu = Emu { raw: 9_144_000 }
+pub const SLIDE_H_4_3: Emu = Emu { raw: 6_858_000 }
+
+pub fn Emu.from_inches(v: f64) -> Emu { Emu { raw: (v * 914_400.0).to_i64() } }
+pub fn Emu.from_pt(v: f64) -> Emu { Emu { raw: (v * 12_700.0).to_i64() } }
+pub fn Emu.from_cm(v: f64) -> Emu { Emu { raw: (v * 360_000.0).to_i64() } }
+pub fn Emu.from_px(px: u32, dpi: u32 = 96) -> Emu {
+    if dpi == 0 { return Emu.from_inches(px.to_f64() / 96.0) }
+    Emu { raw: (px.to_f64() * 914_400.0 / dpi.to_f64()).to_i64() }
+}
+pub fn Emu.to_inches(e: Emu) -> f64 { e.raw.to_f64() / 914_400.0 }
+pub fn Emu.to_pt(e: Emu) -> f64 { e.raw.to_f64() / 12_700.0 }
+pub fn Emu.to_px(e: Emu, dpi: f64 = 96.0) -> f64 { e.raw.to_f64() * dpi / 914_400.0 }
+
+@derive(Copy, Show)
+pub struct Rect {
+    pub left: Emu
+    pub top: Emu
+    pub width: Emu
+    pub height: Emu
+    pub rotation_deg: f64 = 0.0
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RgbColor { pub r: u8, pub g: u8, pub b: u8 }
+
+pub fn RgbColor.from_hex(hex: str) -> Option<RgbColor> {
+    let h = if hex.starts_with("#") { hex[1..].clone() } else { hex.clone() }
+    if h.len() != 6 { return .None }
+    let bytes = std.bytes.of_str(h)
+    let hi = std.enc.hex_nibble(bytes[0])
+    let lo = std.enc.hex_nibble(bytes[1])
+    let hi2 = std.enc.hex_nibble(bytes[2])
+    let lo2 = std.enc.hex_nibble(bytes[3])
+    let hi3 = std.enc.hex_nibble(bytes[4])
+    let lo3 = std.enc.hex_nibble(bytes[5])
+    match (hi, lo, hi2, lo2, hi3, lo3) {
+        (.Some(a), .Some(b), .Some(c), .Some(d), .Some(e), .Some(f)) => {
+            .Some(RgbColor { r: (a * 16u8 + b), g: (c * 16u8 + d), b: (e * 16u8 + f) })
+        }
+        _ => .None
+    }
+}
+
+pub fn RgbColor.to_hex(c: RgbColor) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(std.enc.hex_digit_upper(c.r.to_u64() / 16u64))
+    out.push_byte(std.enc.hex_digit_upper(c.r.to_u64() % 16u64))
+    out.push_byte(std.enc.hex_digit_upper(c.g.to_u64() / 16u64))
+    out.push_byte(std.enc.hex_digit_upper(c.g.to_u64() % 16u64))
+    out.push_byte(std.enc.hex_digit_upper(c.b.to_u64() / 16u64))
+    out.push_byte(std.enc.hex_digit_upper(c.b.to_u64() % 16u64))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn emu_str(e: Emu) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_i64(e.raw)
+    std.text.from_utf8_lossy(s.view_of())
+}
+
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { _ => fallback }
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => fallback }
+}
+
+pub fn parse_emu(s: str, fallback: i64) -> Emu {
+    Emu { raw: parse_i64_or(s, fallback) }
+}
+
+/// Format a finite f64 without scientific notation, trimming trailing zeros.
+pub fn fmt_f64(v: f64) -> str {
+    if v != v {
+        return "0"
+    }
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 1_000_000.0 + 0.5).to_u64()
+    let int_part = scaled / 1_000_000u64
+    let frac_part = scaled % 1_000_000u64
+    let s = std.bytes.Bytes.new()
+    if neg && scaled > 0u64 { s.push_byte(45u8) }
+    s.push_u64(int_part)
+    if frac_part > 0u64 {
+        s.push_byte(46u8)
+        let frac = std.bytes.Bytes.new()
+        frac.push_u64(frac_part)
+        let digits = std.text.from_utf8_lossy(frac.view_of())
+        while digits.len() < 6 { digits = "0$digits" }
+        while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        s.push_str(digits)
+    }
+    std.text.from_utf8_lossy(s.view_of())
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}

@@ -1,0 +1,10 @@
+/// Runnable examples for blood_pptx.
+Package {
+    name: "blood_pptx_examples"
+    entry: "blood_pptx_examples.create_deck"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "blood_pptx", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

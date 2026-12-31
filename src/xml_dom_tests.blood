@@ -1,0 +1,61 @@
+namespace blood_pptx
+
+test "xml roundtrip preserves structure" {
+    let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:p=\"urn:p\" xmlns:a=\"urn:a\"><p:cSld><a:t>Hello &amp; goodbye</a:t><!-- note --><p:unknown attr=\"1\">keep</p:unknown></p:cSld></p:sld>"
+    let doc = XmlDoc.parse(std.bytes.of_str(src).view_of())?
+    assert doc.has_decl
+    assert doc.root.name == "p:sld"
+    let out = doc.to_bytes()
+    let again = XmlDoc.parse(out.view_of())?
+    assert again.root.name == "p:sld"
+    let text = again.root.text_content()
+    assert text.contains("Hello & goodbye")
+    assert text.contains("keep")
+}
+
+test "xml attribute decode and escape" {
+    let src = "<a x=\"1 &amp; 2\" y=\"&quot;q&quot;\"><b/></a>"
+    let doc = XmlDoc.parse(std.bytes.of_str(src).view_of())?
+    assert (doc.root.get_attr("x") ?? "") == "1 & 2"
+    assert (doc.root.get_attr("y") ?? "") == "\"q\""
+    let out = std.text.from_utf8_lossy(doc.to_bytes().view_of())
+    assert out.contains("x=\"1 &amp; 2\"")
+}
+
+test "xml bom stripped" {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    bytes.push(0xEFu8)
+    bytes.push(0xBBu8)
+    bytes.push(0xBFu8)
+    bytes.push_bytes(std.bytes.of_str("<r><a>hi</a></r>").view_of())
+    let doc = XmlDoc.parse(bytes.view_of())?
+    assert doc.root.name == "r"
+    assert doc.root.text_content() == "hi"
+}
+
+test "xml malformed rejected" {
+    let ok = try {
+        let _d = XmlDoc.parse(std.bytes.of_str("<r><a></r>").view_of())?
+        true
+    } catch { _ => false }
+    assert !ok
+}
+
+test "xml find children" {
+    let src = "<r><item id=\"1\"/><item id=\"2\"/><other/></r>"
+    let doc = XmlDoc.parse(std.bytes.of_str(src).view_of())?
+    let items = doc.root.find_all("item")
+    assert items.len() == 2u64
+    assert (items[0].get_attr("id") ?? "") == "1"
+    assert (doc.root.find("other") ?? XmlElem.new("")).name == "other"
+}
+
+test "xml set attr" {
+    let e = XmlElem.new("a")
+    e.set_attr("x", "1")
+    e.set_attr("x", "2")
+    assert e.attrs.len() == 1u64
+    assert (e.get_attr("x") ?? "") == "2"
+    assert e.remove_attr("x")
+    assert !e.remove_attr("x")
+}

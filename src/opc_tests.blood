@@ -1,0 +1,51 @@
+namespace blood_pptx
+
+test "opc rels paths" {
+    assert rels_path_for("") == "_rels/.rels"
+    assert rels_path_for("ppt/slides/slide1.xml") == "ppt/slides/_rels/slide1.xml.rels"
+    assert part_dir("ppt/slides/slide1.xml") == "ppt/slides/"
+    assert part_file("ppt/slides/slide1.xml") == "slide1.xml"
+}
+
+test "opc target resolution" {
+    assert resolve_target("ppt/slides/slide1.xml", "../media/image1.png") == "ppt/media/image1.png"
+    assert resolve_target("ppt/slides/slide1.xml", "/ppt/media/image1.png") == "ppt/media/image1.png"
+    assert resolve_target("", "ppt/presentation.xml") == "ppt/presentation.xml"
+    assert resolve_target("ppt/presentation.xml", "slideMasters/slideMaster1.xml") == "ppt/slideMasters/slideMaster1.xml"
+    assert relative_target("ppt/slides/slide1.xml", "ppt/media/image1.png") == "../media/image1.png"
+    assert relative_target("ppt/slides/slide1.xml", "ppt/slides/slide2.xml") == "slide2.xml"
+    assert relative_target("ppt/presentation.xml", "ppt/theme/theme1.xml") == "theme/theme1.xml"
+}
+
+test "opc case insensitive get" {
+    let arch = zip.Archive.new()
+    zip.Archive.put(mut arch, "PPT/Slides/Slide1.XML", std.bytes.of_str("<p:sld/>").view_of(), .Deflated)?
+    let got = opc_get(arch, "ppt/slides/slide1.xml")? ?? Vec.new<u8>()
+    assert std.text.from_utf8_lossy(got.view_of()) == "<p:sld/>"
+    assert opc_get(arch, "ppt/slides/missing.xml")?.is_none()
+}
+
+test "opc clean entry bytes preserved" {
+    let arch = zip.Archive.new()
+    zip.Archive.put(mut arch, "a.bin", std.bytes.of_str("raw-bytes").view_of(), .Stored)?
+    let before = opc_entries(arch)
+    let mut_arch = zip.Archive.from_bytes(zip.Archive.to_bytes(arch))?
+    let after = opc_entries(mut_arch)
+    assert before.len() == 1u64
+    assert after.len() == 1u64
+    assert std.bytes.eq(before[0].raw_compressed.view_of(), after[0].raw_compressed.view_of())
+}
+
+test "opc rels roundtrip" {
+    let arch = zip.Archive.new()
+    let rels: Vec<Rel> = Vec.new<Rel>()
+    let id1 = rels_add(mut rels, REL_IMAGE, "../media/image1.png")
+    assert id1 == "rId1"
+    let id2 = rels_add(mut rels, REL_SLIDE_LAYOUT, "../slideLayouts/slideLayout1.xml")
+    assert id2 == "rId2"
+    opc_save_rels(mut arch, "ppt/slides/slide1.xml", rels.view_of())?
+    let loaded = opc_load_rels(arch, "ppt/slides/slide1.xml")?
+    assert loaded.len() == 2u64
+    assert loaded[0].target == "../media/image1.png"
+    assert loaded[1].typ == REL_SLIDE_LAYOUT
+}

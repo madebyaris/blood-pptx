@@ -1,0 +1,23 @@
+namespace blood_pptx
+
+/// Errors raised by `blood_pptx`. Every public fallible function fails with this type.
+@derive(Show)
+pub enum PptxError {
+    Io { err: std.sys.IoError }
+    Zip { err: zip.Error }
+    Xml { part: str, err: xml.Error }
+    Image { err: image.Error }
+    Svg { err: svg.Error }
+    Font { err: text.font.Error }
+    EncryptedArchive
+    MissingPart { uri: str }
+    InvalidPart { uri: str, reason: str }
+    InvalidRelationship { source: str, rid: str }
+    UnsupportedMedia { mime: str }
+    IndexOutOfRange { kind: str, index: u64, len: u64 }
+    InvalidArgument { message: str }
+}
+
+pub fn invalid_argument(message: str) -> PptxError {
+    PptxError.InvalidArgument { message: message.clone() }
+}
