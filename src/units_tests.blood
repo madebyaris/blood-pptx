@@ -1,0 +1,41 @@
+namespace blood_pptx
+
+test "emu conversions" {
+    assert Emu.from_inches(1.0).raw == 914_400
+    assert Emu.from_pt(72.0).raw == 914_400
+    assert Emu.from_cm(2.54).raw == 914_389 || Emu.from_cm(2.54).raw == 914_400
+    assert Emu.from_px(96u32).raw == 914_400
+    assert Emu.to_inches(Emu { raw: 914_400 }) == 1.0
+    assert Emu.to_pt(Emu { raw: 12_700 }) == 1.0
+}
+
+test "slide presets" {
+    assert SLIDE_W_16_9.raw == 12_192_000
+    assert SLIDE_H_16_9.raw == 6_858_000
+    assert SLIDE_W_4_3.raw == 9_144_000
+}
+
+test "rgb color hex" {
+    let c = RgbColor.from_hex("#1F4E79") ?? RgbColor { r: 0, g: 0, b: 0 }
+    assert c.r == 31
+    assert c.g == 78
+    assert c.b == 121
+    assert RgbColor.to_hex(c) == "1F4E79"
+    assert RgbColor.from_hex("FFC000").is_some()
+    assert RgbColor.from_hex("xyz").is_none()
+    assert RgbColor.from_hex("12345").is_none()
+}
+
+test "fmt f64 values" {
+    assert fmt_f64(10.0) == "10"
+    assert fmt_f64(0.5) == "0.5"
+    assert fmt_f64(-1.25) == "-1.25"
+    assert fmt_f64(3.14159265) == "3.141593"
+}
+
+test "parse helpers" {
+    assert parse_i64_or("42", 0) == 42
+    assert parse_i64_or("-7", 0) == -7
+    assert parse_i64_or("nope", 9) == 9
+    assert parse_u64_or("13", 0) == 13
+}

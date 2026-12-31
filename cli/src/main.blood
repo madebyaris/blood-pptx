@@ -1,0 +1,454 @@
+namespace bppt
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for a in args {
+        if a.clone() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i].clone() == name && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn first_positional(args: [str]) -> Option<str> {
+    for a in args {
+        if !a.clone().starts_with("-") {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bppt - blood-pptx command line tool")
+    std.sys.Stdio.eprintln("usage:")
+    std.sys.Stdio.eprintln("  bppt info <file.pptx> [--json]")
+    std.sys.Stdio.eprintln("  bppt extract-text <file.pptx> [--slide N] [--notes] [--format text|markdown|json]")
+    std.sys.Stdio.eprintln("  bppt preview <file.pptx> --slide N --out out.png [--width 1280] [--format png|svg]")
+    std.sys.Stdio.eprintln("  bppt replace-text <file.pptx> --find OLD --replace NEW --out out.pptx [--slide N]")
+    0u8
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s.clone()) ?? ()
+}
+
+priv fn json_escape(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 34u32 {
+            out.push("\\\"")
+        } else if u == 92u32 {
+            out.push("\\\\")
+        } else if u == 10u32 {
+            out.push("\\n")
+        } else if u == 13u32 {
+            out.push("\\r")
+        } else if u == 9u32 {
+            out.push("\\t")
+        } else if u < 32u32 {
+            out.push("\\u00")
+            push_hex2(mut out, u)
+        } else {
+            let b = std.bytes.Bytes.new()
+            push_cp_json(mut b, u)
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_hex2(mut s: str, u: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(std.enc.hex_digit_lower(u.to_u64() / 16u64))
+    b.push_byte(std.enc.hex_digit_lower(u.to_u64() % 16u64))
+    s.push(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn push_cp_json(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 + cp / 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 + cp / 4096u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    } else {
+        out.push_byte((0xF0u32 + cp / 262144u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 4096u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        out.push_byte((0x80u32 + cp % 64u32).to_u8())
+    }
+}
+
+priv fn opt_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_escape(s.clone()),
+        .None => "null"
+    }
+}
+
+priv fn media_chart_notes_counts(prs: blood_pptx.Presentation) -> (u64, u64, u64) fails { blood_pptx.PptxError } {
+    let media: Vec<str> = Vec.new<str>()
+    let charts: Vec<str> = Vec.new<str>()
+    let notes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < prs.slide_count() {
+        let slide = prs.slide(i)?
+        if slide.notes_text(prs)?.is_some() {
+            notes += 1u64
+        }
+        for sh in slide.shapes(prs)? {
+            match sh {
+                .Picture { media_uri, .. } => {
+                    if !media.contains(media_uri.clone()) {
+                        media.push(media_uri.clone())
+                    }
+                }
+                .Chart { chart_uri, .. } => {
+                    if !charts.contains(chart_uri.clone()) {
+                        charts.push(chart_uri.clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+    (media.len(), charts.len(), notes)
+}
+
+priv fn run_info(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = match first_positional(args) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt info: missing <file.pptx>")
+            return 1u8
+        }
+    }
+    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt info: $e")
+        return 1u8
+    } }
+    let (media, charts, notes) = try { media_chart_notes_counts(prs)? } catch { _ => (0u64, 0u64, 0u64) }
+    let core = prs.core_properties()
+    let masters = prs.slide_masters()
+    let layouts = prs.slide_layouts()
+    if has_flag(args, "--json") {
+        let out: str = "{\n"
+        out.push("  \"slides\": ${prs.slide_count()},\n")
+        out.push("  \"slide_width_emu\": ${prs.slide_width().raw},\n")
+        out.push("  \"slide_height_emu\": ${prs.slide_height().raw},\n")
+        out.push("  \"slide_width_inches\": ${blood_pptx.fmt_f64(blood_pptx.Emu.to_inches(prs.slide_width()))},\n")
+        out.push("  \"slide_height_inches\": ${blood_pptx.fmt_f64(blood_pptx.Emu.to_inches(prs.slide_height()))},\n")
+        out.push("  \"masters\": [")
+        let first = true
+        for m in masters {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            out.push("{\"name\": ${json_escape(m.name.clone())}, \"part\": ${json_escape(m.part_uri.clone())}}")
+        }
+        out.push("],\n  \"layouts\": [")
+        first = true
+        for l in layouts {
+            if !first {
+                out.push(", ")
+            }
+            first = false
+            out.push("{\"name\": ${json_escape(l.name.clone())}, \"type\": ${json_escape(l.typ.clone())}, \"part\": ${json_escape(l.part_uri.clone())}}")
+        }
+        out.push("],\n")
+        out.push("  \"core_properties\": {\"title\": ${opt_json(core.title.clone())}, \"subject\": ${opt_json(core.subject.clone())}, \"author\": ${opt_json(core.author.clone())}, \"keywords\": ${opt_json(core.keywords.clone())}, \"comments\": ${opt_json(core.comments.clone())}, \"last_modified_by\": ${opt_json(core.last_modified_by.clone())}, \"created\": ${opt_json(core.created.clone())}, \"modified\": ${opt_json(core.modified.clone())}},\n")
+        out.push("  \"media_parts\": $media,\n")
+        out.push("  \"charts\": $charts,\n")
+        out.push("  \"notes_slides\": $notes\n")
+        out.push("}\n")
+        print_out(out.clone())
+        return 0u8
+    }
+    print_out("slides: ${prs.slide_count()}\n")
+    print_out("size: ${prs.slide_width().raw} x ${prs.slide_height().raw} EMU (${blood_pptx.fmt_f64(blood_pptx.Emu.to_inches(prs.slide_width()))} x ${blood_pptx.fmt_f64(blood_pptx.Emu.to_inches(prs.slide_height()))} in)\n")
+    print_out("masters: ${masters.len()}\n")
+    for m in masters {
+        print_out("  - ${m.part_uri.clone()} \"${m.name.clone()}\"\n")
+    }
+    print_out("layouts: ${layouts.len()}\n")
+    for l in layouts {
+        print_out("  - ${l.name.clone()} (${l.typ.clone()}) ${l.part_uri.clone()}\n")
+    }
+    match core.title {
+        .Some(t) => print_out("title: $t\n"),
+        .None => {}
+    }
+    match core.author {
+        .Some(a) => print_out("author: $a\n"),
+        .None => {}
+    }
+    print_out("media: $media\n")
+    print_out("charts: $charts\n")
+    print_out("notes: $notes\n")
+    0u8
+}
+
+priv fn run_extract(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = match first_positional(args) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt extract-text: missing <file.pptx>")
+            return 1u8
+        }
+    }
+    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt extract-text: $e")
+        return 1u8
+    } }
+    let include_notes = has_flag(args, "--notes")
+    let format = flag_value(args, "--format") ?? "text"
+    let texts = try { prs.extract_text(include_notes)? } catch { e => {
+        std.sys.Stdio.eprintln("bppt extract-text: $e")
+        return 1u8
+    } }
+    let only: Option<u64> = match flag_value(args, "--slide") {
+        .Some(v) => {
+            let n = blood_pptx.parse_u64_or(v.clone(), 0u64)
+            if n == 0u64 {
+                std.sys.Stdio.eprintln("bppt extract-text: --slide must be a 1-based number")
+                return 1u8
+            }
+            .Some(n - 1u64)
+        }
+        .None => .None
+    }
+    if format.clone() == "json" {
+        let out: str = "[\n"
+        let first = true
+        for t in texts {
+            let in_scope = match only {
+                .Some(si) => si == t.slide_index,
+                .None => true
+            }
+            if !in_scope {
+                continue
+            }
+            if !first {
+                out.push(",\n")
+            }
+            first = false
+            out.push("{\"slide\": ${t.slide_index + 1u64}, \"title\": ${opt_json(t.title.clone())}, \"blocks\": [")
+            let bf = true
+            for b in t.blocks {
+                if !bf {
+                    out.push(", ")
+                }
+                bf = false
+                out.push(json_escape(b.clone()))
+            }
+            out.push("], \"notes\": ${opt_json(t.notes.clone())}}")
+        }
+        out.push("\n]\n")
+        print_out(out.clone())
+        return 0u8
+    }
+    for t in texts {
+        let in_scope = match only {
+            .Some(si) => si == t.slide_index,
+            .None => true
+        }
+        if !in_scope {
+            continue
+        }
+        if format.clone() == "markdown" {
+            print_out("# Slide ${t.slide_index + 1u64}\n\n")
+            match t.title {
+                .Some(title) => print_out("## $title\n\n"),
+                .None => {}
+            }
+            for b in t.blocks {
+                print_out("$b\n\n")
+            }
+            match t.notes {
+                .Some(n) => print_out("> Notes: $n\n"),
+                .None => {}
+            }
+        } else {
+            print_out("== Slide ${t.slide_index + 1u64} ==\n")
+            match t.title {
+                .Some(title) => print_out("$title\n"),
+                .None => {}
+            }
+            for b in t.blocks {
+                print_out("$b\n")
+            }
+            match t.notes {
+                .Some(n) => print_out("Notes: $n\n"),
+                .None => {}
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = match first_positional(args) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt preview: missing <file.pptx>")
+            return 1u8
+        }
+    }
+    let out_path = match flag_value(args, "--out") {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt preview: --out is required")
+            return 1u8
+        }
+    }
+    let slide_n = match flag_value(args, "--slide") {
+        .Some(v) => {
+            let n = blood_pptx.parse_u64_or(v.clone(), 0u64)
+            if n == 0u64 {
+                std.sys.Stdio.eprintln("bppt preview: --slide must be a 1-based number")
+                return 1u8
+            }
+            n - 1u64
+        }
+        .None => 0u64
+    }
+    let width = match flag_value(args, "--width") {
+        .Some(v) => blood_pptx.parse_u64_or(v.clone(), 1280u64).to_u32(),
+        .None => 1280u32
+    }
+    let format = match flag_value(args, "--format") {
+        .Some(f) => f,
+        .None => {
+            if out_path.ends_with(".svg") { "svg" } else { "png" }
+        }
+    }
+    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt preview: $e")
+        return 1u8
+    } }
+    let opts = blood_pptx.preview.PreviewOptions { width_px: width, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+    if format.clone() == "svg" {
+        let svg = try { blood_pptx.preview.render_slide_svg(prs, slide_n, opts.clone())? } catch { e => {
+            std.sys.Stdio.eprintln("bppt preview: $e")
+            return 1u8
+        } }
+        let written = try { std.sys.Fs.write(out_path.clone(), std.bytes.of_str(svg.clone()))? } catch { e => {
+            std.sys.Stdio.eprintln("bppt preview: $e")
+            return 1u8
+        } }
+        let _ = written
+        print_out("wrote $out_path\n")
+        return 0u8
+    }
+    let png = try { blood_pptx.preview.render_slide_png(prs, slide_n, opts.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt preview: $e")
+        return 1u8
+    } }
+    let written2 = try { std.sys.Fs.write(out_path.clone(), png)? } catch { e => {
+        std.sys.Stdio.eprintln("bppt preview: $e")
+        return 1u8
+    } }
+    let _ = written2
+    print_out("wrote $out_path\n")
+    0u8
+}
+
+priv fn run_replace(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = match first_positional(args) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt replace-text: missing <file.pptx>")
+            return 1u8
+        }
+    }
+    let find = match flag_value(args, "--find") {
+        .Some(f) => f,
+        .None => {
+            std.sys.Stdio.eprintln("bppt replace-text: --find is required")
+            return 1u8
+        }
+    }
+    let replace = flag_value(args, "--replace") ?? ""
+    let out_path = match flag_value(args, "--out") {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("bppt replace-text: --out is required")
+            return 1u8
+        }
+    }
+    let only: Option<u64> = match flag_value(args, "--slide") {
+        .Some(v) => {
+            let n = blood_pptx.parse_u64_or(v.clone(), 0u64)
+            if n == 0u64 {
+                std.sys.Stdio.eprintln("bppt replace-text: --slide must be a 1-based number")
+                return 1u8
+            }
+            .Some(n - 1u64)
+        }
+        .None => .None
+    }
+    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt replace-text: $e")
+        return 1u8
+    } }
+    let count = try { prs.replace_text_in(find.clone(), replace.clone(), only)? } catch { e => {
+        std.sys.Stdio.eprintln("bppt replace-text: $e")
+        return 1u8
+    } }
+    let saved = try { prs.save(out_path.clone())? } catch { e => {
+        std.sys.Stdio.eprintln("bppt replace-text: $e")
+        return 1u8
+    } }
+    let _ = saved
+    print_out("replacements: $count\n")
+    print_out("wrote $out_path\n")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let prs_unused: u64 = 0u64
+    let _ = prs_unused
+    if args.is_empty() {
+        return usage()
+    }
+    let cmd = args[0].clone()
+    let rest_vec = args.slice(1u64, args.len())
+    let rest: [str] = rest_vec.view_of()
+    if cmd.clone() == "info" {
+        return run_info(rest)
+    }
+    if cmd.clone() == "extract-text" {
+        return run_extract(rest)
+    }
+    if cmd.clone() == "preview" {
+        return run_preview(rest)
+    }
+    if cmd.clone() == "replace-text" {
+        return run_replace(rest)
+    }
+    if cmd.clone() == "--help" || cmd.clone() == "-h" || cmd.clone() == "help" {
+        return usage()
+    }
+    std.sys.Stdio.eprintln("bppt: unknown command $cmd")
+    let _code = usage()
+    1u8
+}

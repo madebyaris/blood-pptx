@@ -1,0 +1,72 @@
+namespace blood_pptx
+
+pub fn media_ext_mime(format: image.Format) -> (str, str) {
+    match format {
+        .Png => ("png", "image/png"),
+        .Jpeg => ("jpg", "image/jpeg"),
+        .Gif => ("gif", "image/gif"),
+        .Webp => ("webp", "image/webp"),
+        .Bmp => ("bmp", "image/bmp"),
+        .Qoi => ("qoi", "image/qoi"),
+        .Ppm => ("ppm", "image/x-portable-pixmap"),
+        .Tga => ("tga", "image/x-tga"),
+        .Tiff => ("tif", "image/tiff")
+    }
+}
+
+pub fn media_method(format: image.Format) -> zip.Method {
+    match format {
+        .Png => zip.Method.Stored,
+        .Jpeg => zip.Method.Stored,
+        .Gif => zip.Method.Stored,
+        .Webp => zip.Method.Stored,
+        _ => zip.Method.Deflated
+    }
+}
+
+/// Embed image bytes under `ppt/media/`, deduplicating by CRC32 + size.
+/// Returns `(part_uri, mime)`.
+pub fn embed_image(mut archive: zip.Archive, bytes: [u8]) -> (str, str) fails { PptxError } {
+    let header = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail PptxError.Image { err: e } }
+    let (ext, mime) = media_ext_mime(header.format.clone())
+    let crc = std.hash.crc32(bytes)
+    let size = bytes.len()
+    let entries = opc_entries(archive)
+    let max_n: u64 = 0u64
+    for e in entries {
+        if e.path.starts_with("ppt/media/") {
+            if e.crc32 == crc && e.uncompressed_size == size {
+                opc_ensure_default(mut archive, ext.clone(), mime.clone())?
+                return (e.path.clone(), mime)
+            }
+            let n = media_number(e.path.clone())
+            if n > max_n {
+                max_n = n
+            }
+        }
+    }
+    let uri = "ppt/media/image${max_n + 1u64}.$ext"
+    opc_put(mut archive, uri.clone(), bytes, media_method(header.format.clone()))?
+    opc_ensure_default(mut archive, ext.clone(), mime.clone())?
+    (uri, mime)
+}
+
+priv fn media_number(path: str) -> u64 {
+    let file = part_file(path.clone())
+    let i: u64 = 0u64
+    let digits: str = ""
+    while i < file.len() {
+        let ch = file[i..i + 1]
+        if ch >= "0" && ch <= "9" {
+            digits.push(ch.clone())
+        }
+        i += 1u64
+    }
+    parse_u64_or(digits, 0)
+}
+
+/// Native pixel size of an inspectable image, in EMU at 96 DPI.
+pub fn image_native_size(bytes: [u8]) -> Option<(Emu, Emu)> fails { PptxError } {
+    let header = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail PptxError.Image { err: e } }
+    .Some((Emu.from_px(header.w), Emu.from_px(header.h)))
+}

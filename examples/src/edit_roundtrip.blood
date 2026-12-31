@@ -1,0 +1,33 @@
+namespace blood_pptx_examples.edit_roundtrip
+
+priv fn run(in_path: str, out_path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { blood_pptx.PptxError } {
+    let prs = blood_pptx.Presentation.open(in_path.clone())?
+    let count = prs.replace_text_in("Hello", "Goodbye", .None)?
+    std.sys.Stdio.write_out("replacements: $count\n") ?? ()
+    let props = prs.core_properties()
+    props.title = .Some("Edited by blood-pptx")
+    prs.set_core_properties(props.clone())
+    prs.save(out_path.clone())?
+    let back = blood_pptx.Presentation.open(out_path.clone())?
+    let texts = back.extract_text(false)?
+    for t in texts {
+        std.sys.Stdio.write_out("slide ${t.slide_index + 1u64}:\n") ?? ()
+        for b in t.blocks {
+            std.sys.Stdio.write_out("  $b\n") ?? ()
+        }
+    }
+    std.sys.Stdio.write_out("wrote $out_path\n") ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let in_path = if args.len() > 0u64 { args[0].clone() } else { "create_deck.pptx" }
+    let out_path = if args.len() > 1u64 { args[1].clone() } else { "edited.pptx" }
+    try {
+        run(in_path.clone(), out_path.clone())?
+        0u8
+    } catch { e => {
+        std.sys.Stdio.eprintln("edit_roundtrip: $e")
+        1u8
+    } }
+}

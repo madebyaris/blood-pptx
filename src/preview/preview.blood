@@ -1,0 +1,209 @@
+namespace blood_pptx.preview
+
+/// Options for slide preview rendering.
+@derive(Copy, Eq, Show)
+pub struct PreviewOptions {
+    pub width_px: u32 = 1280
+    pub height_px: Option<u32> = .None
+    pub background: blood_pptx.RgbColor = blood_pptx.RgbColor { r: 255, g: 255, b: 255 }
+    pub outlines_in_svg: bool = false
+}
+
+priv struct Dims {
+    ctx: LayoutCtx
+    w_px: u32
+    h_px: u32
+}
+
+priv fn make_dims(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> Dims fails { blood_pptx.PptxError } {
+    let slide = prs.slide(slide_index)?
+    let _ = slide
+    let sw = emu_f(prs.slide_width())
+    let sh = emu_f(prs.slide_height())
+    let w_px = if opts.width_px == 0u32 { 1280u32 } else { opts.width_px }
+    let h_px = match opts.height_px {
+        .Some(h) => if h == 0u32 { 1u32 } else { h },
+        .None => {
+            if sw > 0.0 {
+                let derived = (w_px.to_f64() * sh / sw).to_i64()
+                if derived < 1i64 { 1u32 } else { derived.to_u32() }
+            } else {
+                720u32
+            }
+        }
+    }
+    Dims {
+        ctx: LayoutCtx { sx: w_px.to_f64() / sw, sy: h_px.to_f64() / sh },
+        w_px,
+        h_px
+    }
+}
+
+priv fn flat_shapes(prs: blood_pptx.Presentation, slide_index: u64) -> Vec<FlatShape> fails { blood_pptx.PptxError } {
+    let slide = prs.slide(slide_index)?
+    let out: Vec<FlatShape> = Vec.new<FlatShape>()
+    for sh in slide.shapes(prs)? {
+        flatten_shape(sh.clone(), 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, mut out)
+    }
+    out
+}
+
+priv fn slide_bg(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> blood_pptx.RgbColor fails { blood_pptx.PptxError } {
+    let slide = prs.slide(slide_index)?
+    match slide.background_color(prs)? {
+        .Some(c) => c,
+        .None => opts.background.clone()
+    }
+}
+
+priv fn svg_header(w_px: u32, h_px: u32, bg: blood_pptx.RgbColor) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w_px\" height=\"$h_px\" viewBox=\"0 0 $w_px $h_px\">")
+    let hex = blood_pptx.RgbColor.to_hex(bg)
+    out.push_str("<rect x=\"0\" y=\"0\" width=\"$w_px\" height=\"$h_px\" fill=\"#$hex\"/>")
+    out
+}
+
+priv fn picture_svg_image(mut out: std.bytes.Bytes, rect: PxRect, mime: str, bytes: [u8]) {
+    let b64 = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    out.push_str("<image x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" preserveAspectRatio=\"none\" href=\"data:$mime;base64,$b64\"/>")
+}
+
+priv fn picture_rgba(prs: blood_pptx.Presentation, flat: FlatShape, ctx: LayoutCtx) -> Option<image.Image> fails { blood_pptx.PptxError } {
+    match flat.shape.clone() {
+        .Picture { media_uri, crop, rect, .. } => {
+            if media_uri.is_empty() {
+                return .None
+            }
+            let bytes = match opc_get_pub(prs, media_uri.clone())? {
+                .Some(b) => b,
+                .None => return .None
+            }
+            let decoded = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { e => fail blood_pptx.PptxError.Image { err: e } }
+            let cropped = match crop {
+                .Some(c) => {
+                    let cx = (c.left * decoded.w.to_f64()).to_i64()
+                    let cy = (c.top * decoded.h.to_f64()).to_i64()
+                    let cw = ((1.0 - c.left - c.right) * decoded.w.to_f64()).to_i64()
+                    let ch = ((1.0 - c.top - c.bottom) * decoded.h.to_f64()).to_i64()
+                    let cropped_opt: Option<image.Image> = try { .Some(crop_pixels(decoded, cx, cy, cw, ch)?) } catch { _ => .None }
+                    match cropped_opt {
+                        .Some(img) => img,
+                        .None => decoded
+                    }
+                }
+                .None => decoded
+            }
+            let tw = (emu_f(rect.width) * ctx.sx).to_i64()
+            let th = (emu_f(rect.height) * ctx.sy).to_i64()
+            if tw <= 0i64 || th <= 0i64 {
+                return .Some(cropped)
+            }
+            let resized = try { image.resample(cropped, tw.to_u32(), th.to_u32(), image.Filter.Bilinear)? } catch { e => fail blood_pptx.PptxError.Image { err: e } }
+            .Some(resized)
+        }
+        _ => .None
+    }
+}
+
+priv fn opc_get_pub(prs: blood_pptx.Presentation, uri: str) -> Option<Vec<u8>> fails { blood_pptx.PptxError } {
+    blood_pptx.opc_get(prs.archive, uri.clone())?
+}
+
+pub fn render_slide_svg(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> str fails { blood_pptx.PptxError } {
+    let rc = make_dims(prs, slide_index, opts.clone())?
+    let bg = slide_bg(prs, slide_index, opts.clone())?
+    let reg_bytes = carlito_regular()
+    let bold_bytes = carlito_bold()
+    let regular = try { text.font.Face.from_bytes(reg_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
+    let bold = try { text.font.Face.from_bytes(bold_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
+    let out = svg_header(rc.w_px, rc.h_px, bg.clone())
+    let semantic = !opts.outlines_in_svg
+    for flat in flat_shapes(prs, slide_index)? {
+        match flat.shape.clone() {
+            .Picture { media_uri, rect, .. } => {
+                if !media_uri.is_empty() {
+                    match opc_get_pub(prs, media_uri.clone())? {
+                        .Some(bytes) => {
+                            let (ext, mime) = media_mime_pub(media_uri.clone())
+                            let _ = ext
+                            picture_svg_image(mut out, px_rect(rect.clone(), rc.ctx), mime.clone(), bytes.view_of())
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {
+                append_shape_svg(mut out, flat.clone(), rc.ctx, regular, bold, semantic)?
+            }
+        }
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn render_slide_rgba(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> image.Image fails { blood_pptx.PptxError } {
+    let rc = make_dims(prs, slide_index, opts.clone())?
+    let bg = slide_bg(prs, slide_index, opts.clone())?
+    let reg_bytes = carlito_regular()
+    let bold_bytes = carlito_bold()
+    let regular = try { text.font.Face.from_bytes(reg_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
+    let bold = try { text.font.Face.from_bytes(bold_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
+    let canvas = solid_image(rc.w_px, rc.h_px, bg.clone())
+    let batch = svg_header(rc.w_px, rc.h_px, blood_pptx.RgbColor { r: 0, g: 0, b: 0 })
+    batch.clear()
+    batch.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${rc.w_px}\" height=\"${rc.h_px}\" viewBox=\"0 0 ${rc.w_px} ${rc.h_px}\">")
+    let header_len = batch.len()
+    for flat in flat_shapes(prs, slide_index)? {
+        match flat.shape.clone() {
+            .Picture { rect, media_uri, .. } => {
+                if batch.len() > header_len {
+                    batch.push_str("</svg>")
+                    let surf = try { svg.render(batch.view_of(), rc.w_px.to_u64(), rc.h_px.to_u64())? } catch { e => fail blood_pptx.PptxError.Svg { err: e } }
+                    let surf_img = surface_to_image(move surf)
+                    composite_over(mut canvas, surf_img, 0i64, 0i64)
+                    batch.clear()
+                    batch.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${rc.w_px}\" height=\"${rc.h_px}\" viewBox=\"0 0 ${rc.w_px} ${rc.h_px}\">")
+                    header_len = batch.len()
+                }
+                if !media_uri.is_empty() {
+                    match picture_rgba(prs, flat.clone(), rc.ctx)? {
+                        .Some(img) => {
+                            let dx = (emu_f(rect.left) * rc.ctx.sx).to_i64()
+                            let dy = (emu_f(rect.top) * rc.ctx.sy).to_i64()
+                            composite_over(mut canvas, img, dx, dy)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {
+                append_shape_svg(mut batch, flat.clone(), rc.ctx, regular, bold, false)?
+            }
+        }
+    }
+    if batch.len() > header_len {
+        batch.push_str("</svg>")
+        let surf = try { svg.render(batch.view_of(), rc.w_px.to_u64(), rc.h_px.to_u64())? } catch { e => fail blood_pptx.PptxError.Svg { err: e } }
+        let surf_img = surface_to_image(move surf)
+        composite_over(mut canvas, surf_img, 0i64, 0i64)
+    }
+    canvas
+}
+
+pub fn render_slide_png(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> Vec<u8> fails { blood_pptx.PptxError } {
+    let img = render_slide_rgba(prs, slide_index, opts.clone())?
+    try { image.png_encode(img)? } catch { e => fail blood_pptx.PptxError.Image { err: e } }
+}
+
+priv fn media_mime_pub(uri: str) -> (str, str) {
+    let ext = blood_pptx.extension_of(uri.clone())
+    match ext.clone() {
+        "png" => ("png", "image/png"),
+        "jpg" | "jpeg" => ("jpg", "image/jpeg"),
+        "gif" => ("gif", "image/gif"),
+        "bmp" => ("bmp", "image/bmp"),
+        "webp" => ("webp", "image/webp"),
+        _ => (ext.clone(), "application/octet-stream")
+    }
+}

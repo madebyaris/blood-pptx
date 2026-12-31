@@ -1,0 +1,129 @@
+namespace blood_pptx_examples.create_deck
+
+priv fn rect(inches_left: f64, inches_top: f64, inches_w: f64, inches_h: f64) -> blood_pptx.Rect {
+    blood_pptx.Rect {
+        left: blood_pptx.Emu.from_inches(inches_left),
+        top: blood_pptx.Emu.from_inches(inches_top),
+        width: blood_pptx.Emu.from_inches(inches_w),
+        height: blood_pptx.Emu.from_inches(inches_h),
+        rotation_deg: 0.0
+    }
+}
+
+priv fn checker_png() -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.new<u8>()
+    let y: u64 = 0u64
+    while y < 32u64 {
+        let x: u64 = 0u64
+        while x < 48u64 {
+            let on = ((x / 8u64) + (y / 8u64)) % 2u64 == 0u64
+            if on {
+                pixels.push(0x1Fu8)
+                pixels.push(0x4Eu8)
+                pixels.push(0x79u8)
+                pixels.push(255u8)
+            } else {
+                pixels.push(0xFFu8)
+                pixels.push(0xC0u8)
+                pixels.push(0x00u8)
+                pixels.push(255u8)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let img = image.Image { w: 48u32, h: 32u32, pixels }
+    image.png_encode(img)?
+}
+
+priv fn run(out_path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { blood_pptx.PptxError } {
+    let prs = blood_pptx.Presentation.new()
+    let s0 = prs.add_slide(0u64)?
+    let slide0 = prs.slide(s0)?
+    let title_id = slide0.add_textbox(mut prs, rect(0.6, 0.4, 12.0, 1.1))?
+    let tf = blood_pptx.TextFrame.plain("Hello from blood-pptx")
+    tf.paragraphs[0].runs[0].font.size_pt = .Some(40.0)
+    tf.paragraphs[0].runs[0].font.bold = .Some(true)
+    tf.paragraphs[0].runs[0].font.color = .Some(blood_pptx.RgbColor { r: 0x1F, g: 0x4E, b: 0x79 })
+    tf.paragraphs[0].alignment = .Some(blood_pptx.Alignment.Left)
+    slide0.set_shape_text(mut prs, title_id.to_u32(), tf)?
+    let body_id = slide0.add_textbox(mut prs, rect(0.6, 1.8, 12.0, 3.5))?
+    let body = blood_pptx.empty_text_frame()
+    body.paragraphs[0] = blood_pptx.Paragraph {
+        runs: [blood_pptx.Run { text: "Pure-Blood create, read, edit and preview", font: blood_pptx.FontStyle { size_pt: .Some(24.0) } }],
+        alignment: .None,
+        level: 0,
+        bullet: .Char { ch: "•" },
+        space_before_pt: .None,
+        space_after_pt: .Some(12.0)
+    }
+    body.paragraphs.push(blood_pptx.Paragraph {
+        runs: [blood_pptx.Run { text: "No C, no FFI, no shelling out", font: blood_pptx.FontStyle { size_pt: .Some(24.0) } }],
+        alignment: .None,
+        level: 0,
+        bullet: .Char { ch: "•" },
+        space_before_pt: .None,
+        space_after_pt: .Some(12.0)
+    })
+    slide0.set_shape_text(mut prs, body_id.to_u32(), body)?
+
+    let s1 = prs.add_slide(0u64)?
+    let slide1 = prs.slide(s1)?
+    slide1.set_background_color(mut prs, blood_pptx.RgbColor { r: 0xF2, g: 0xF5, b: 0xF9 })?
+    let box_id = slide1.add_autoshape(mut prs, blood_pptx.PresetGeometry.RoundRect, rect(0.6, 0.6, 5.5, 2.2))?
+    slide1.set_shape_fill(mut prs, box_id.to_u32(), blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 0xFF, g: 0xC0, b: 0x00 }, alpha: 255u8 })?
+    slide1.set_shape_line(mut prs, box_id.to_u32(), blood_pptx.LineStyle { color: .Some(blood_pptx.RgbColor { r: 0, g: 0, b: 0 }), width: blood_pptx.Emu.from_pt(2.0), dashed: false })?
+    let box_tf = blood_pptx.TextFrame.plain("Rounded rectangle")
+    box_tf.paragraphs[0].runs[0].font.size_pt = .Some(20.0)
+    box_tf.paragraphs[0].alignment = .Some(blood_pptx.Alignment.Center)
+    box_tf.anchor = blood_pptx.Anchor.Middle
+    slide1.set_shape_text(mut prs, box_id.to_u32(), box_tf)?
+    let oval_id = slide1.add_autoshape(mut prs, blood_pptx.PresetGeometry.Ellipse, rect(7.2, 0.6, 3.4, 2.2))?
+    slide1.set_shape_fill(mut prs, oval_id.to_u32(), blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 0x4F, g: 0x81, b: 0xBD }, alpha: 255u8 })?
+    let arrow_id = slide1.add_autoshape(mut prs, blood_pptx.PresetGeometry.RightArrow, rect(0.6, 3.4, 4.2, 1.2))?
+    slide1.set_shape_fill(mut prs, arrow_id.to_u32(), blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 0x9B, g: 0xBB, b: 0x59 }, alpha: 255u8 })?
+    let png = try { checker_png()? } catch { _ => Vec.new<u8>() }
+    let pic_id = slide1.add_picture(mut prs, png.view_of(), rect(5.6, 3.4, 5.6, 3.2))?
+    let _ = pic_id
+
+    let s2 = prs.add_slide(0u64)?
+    let slide2 = prs.slide(s2)?
+    let tbl_id = slide2.add_table(mut prs, 3u64, 3u64, rect(0.6, 0.6, 7.4, 2.4))?
+    let table = blood_pptx.empty_table(3u64, 3u64, rect(0.6, 0.6, 7.4, 2.4))
+    table.set_cell_text(0u64, 0u64, "Region")?
+    table.set_cell_text(0u64, 1u64, "Q1")?
+    table.set_cell_text(0u64, 2u64, "Q2")?
+    table.set_cell_text(1u64, 0u64, "North")?
+    table.set_cell_text(1u64, 1u64, "10")?
+    table.set_cell_text(1u64, 2u64, "14")?
+    table.set_cell_text(2u64, 0u64, "South")?
+    table.set_cell_text(2u64, 1u64, "7")?
+    table.set_cell_text(2u64, 2u64, "9")?
+    if table.rows.len() > 0u64 {
+        let c00 = table.rows[0].cells[0].clone()
+        c00.fill = blood_pptx.Fill.Solid { color: blood_pptx.RgbColor { r: 0xD9, g: 0xE2, b: 0xF3 }, alpha: 255u8 }
+        table.rows[0].cells[0] = c00
+    }
+    slide2.set_shape_table(mut prs, tbl_id.to_u32(), table.clone())?
+    let data = blood_pptx.CategoryChartData {
+        categories: ["Q1", "Q2", "Q3"],
+        series: [blood_pptx.ChartSeries { name: "Revenue", values: [10.0, 20.0, 15.0] }]
+    }
+    let chart_id = slide2.add_chart(mut prs, blood_pptx.ChartKind.ColumnClustered, data, rect(8.6, 0.6, 4.1, 3.4))?
+    let _ = chart_id
+    slide2.set_notes_text(mut prs, "Speaker notes for the data slide.")?
+    prs.save(out_path.clone())?
+    std.sys.Stdio.write_out("wrote $out_path\n") ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let path = if args.len() > 0u64 { args[0].clone() } else { "create_deck.pptx" }
+    try {
+        run(path.clone())?
+        0u8
+    } catch { e => {
+        std.sys.Stdio.eprintln("create_deck: $e")
+        1u8
+    } }
+}

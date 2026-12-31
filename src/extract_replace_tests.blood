@@ -1,0 +1,64 @@
+namespace blood_pptx
+
+priv fn box_rect() -> Rect {
+    Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 3657600 }, height: Emu { raw: 914400 }, rotation_deg: 0.0 }
+}
+
+test "extract text ordering" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    prs.add_slide(0u64)?
+    let s0 = prs.slide(0u64)?
+    let id = s0.add_textbox(mut prs, box_rect())?
+    let tf = empty_text_frame()
+    tf.paragraphs[0].runs.push(Run { text: "Hel", font: FontStyle {} })
+    tf.paragraphs[0].runs.push(Run { text: "lo world", font: FontStyle {} })
+    tf.paragraphs.push(Paragraph { runs: [Run { text: "second line", font: FontStyle {} }] })
+    s0.set_shape_text(mut prs, id.to_u32(), tf)?
+    s0.set_notes_text(mut prs, "note text")?
+    let got = prs.extract_text(true)?
+    assert got.len() == 2u64
+    assert got[0].blocks.len() == 1u64
+    assert got[0].blocks[0] == "Hello world\nsecond line"
+    assert (got[0].notes ?? "") == "note text"
+    assert got[1].blocks.is_empty()
+    let quiet = prs.extract_text(false)?
+    assert quiet[0].notes.is_none()
+}
+
+test "replace text across runs" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    prs.add_slide(0u64)?
+    let s0 = prs.slide(0u64)?
+    let id = s0.add_textbox(mut prs, box_rect())?
+    let tf = empty_text_frame()
+    tf.paragraphs[0].runs.push(Run { text: "Hel", font: FontStyle {} })
+    tf.paragraphs[0].runs.push(Run { text: "lo world", font: FontStyle {} })
+    s0.set_shape_text(mut prs, id.to_u32(), tf)?
+    let n = prs.replace_text_in("lo wo", "LO WO", .None)?
+    assert n == 1u64
+    let got = prs.extract_text(false)?
+    assert got[0].blocks[0] == "HelLO WOrld"
+    let n_all = prs.replace_text_in("l", "L", .Some(0u64))?
+    assert n_all == 2u64
+    let got2 = prs.extract_text(false)?
+    assert got2[0].blocks[0] == "HeLLO WOrLd"
+    let n_none = prs.replace_text_in("absent", "x", .None)?
+    assert n_none == 0u64
+}
+
+test "replace preserves other slides bytes" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    prs.add_slide(0u64)?
+    let s1 = prs.slide(1u64)?
+    let id = s1.add_textbox(mut prs, box_rect())?
+    s1.set_shape_text(mut prs, id.to_u32(), TextFrame.plain("untouched"))?
+    let bytes1 = prs.to_bytes()?
+    let back = Presentation.from_bytes(bytes1.view_of())?
+    let n = back.replace_text_in("untouched", "changed", .Some(0u64))?
+    assert n == 0u64
+    let got = back.extract_text(false)?
+    assert got[1].blocks[0] == "untouched"
+}

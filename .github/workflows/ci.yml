@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  policy-check:
+    name: Dependency policy gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: No external dependencies / no FFI / no process spawn
+        run: python3 tools/check_no_external_deps.py
+      - name: Prove the gate rejects bad cases
+        run: python3 tools/check_no_external_deps.py --self-test
+
+  blood-test:
+    name: Blood check, lint, tests, release build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.28
+        run: |
+          mkdir -p "$HOME/blood-bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | tar xz -C "$HOME/blood-bin"
+          echo "$HOME/blood-bin" >> "$GITHUB_PATH"
+      - name: Typecheck
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Tests
+        run: blood test
+      - name: Build bppt (release)
+        run: |
+          mkdir -p bin
+          blood build --release bppt.main -o bin/bppt
+      - name: Build create_deck example (release)
+        run: blood build --release blood_pptx_examples.create_deck.main -o bin/create_deck
+
+  interop-test:
+    name: python-pptx + LibreOffice interop (test harness only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.28
+        run: |
+          mkdir -p "$HOME/blood-bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | tar xz -C "$HOME/blood-bin"
+          echo "$HOME/blood-bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install harness tools (never runtime dependencies)
+        run: |
+          python3 -m pip install python-pptx pypdf
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libreoffice-impress
+      - name: Build bppt and examples
+        run: |
+          blood pkg lock
+          mkdir -p bin gen rt previews
+          blood build --release bppt.main -o bin/bppt
+          blood build --release blood_pptx_examples.create_deck.main -o bin/create_deck
+      - name: Generate decks with blood-pptx
+        run: bin/create_deck gen/create_deck.pptx
+      - name: Round-trip fixtures with bppt replace-text
+        run: |
+          bin/bppt replace-text tests/fixtures/python_pptx_deck.pptx --find Quarterly --replace Annual --out rt/python_pptx_deck.pptx
+          bin/bppt replace-text tests/fixtures/libreoffice_deck.pptx --find Quarterly --replace Annual --out rt/libreoffice_deck.pptx
+          bin/bppt replace-text gen/create_deck.pptx --find Hello --replace Goodbye --out rt/create_deck.pptx
+      - name: Preview smoke test
+        run: |
+          bin/bppt preview gen/create_deck.pptx --slide 1 --out previews/slide1.png --width 640
+          bin/bppt preview tests/fixtures/python_pptx_deck.pptx --slide 3 --out previews/fixture3.png --width 640
+      - name: Validate with python-pptx and LibreOffice
+        run: python3 tools/verify_interop.py gen rt tests/fixtures

@@ -1,0 +1,5 @@
+/bin/
+.blood/
+*.pptx
+!tests/fixtures/*.pptx
+__pycache__/

@@ -1,0 +1,215 @@
+namespace blood_pptx
+
+/// Text extracted from one slide.
+pub struct SlideText {
+    pub slide_index: u64
+    pub title: Option<str> = .None
+    pub blocks: Vec<str> = Vec.new<str>()
+    pub notes: Option<str> = .None
+}
+
+priv fn placeholder_text_in(e: XmlElem, types: [str]) -> Option<str> {
+    if e.named("sp") {
+        match e.find("nvSpPr") {
+            .Some(nv) => match nv.find("nvPr") {
+                .Some(nvpr) => match nvpr.find("ph") {
+                    .Some(ph) => {
+                        let typ = ph.get_attr("type") ?? "body"
+                        if slice_contains(types, typ.clone()) {
+                            match e.find("txBody") {
+                                .Some(tx) => {
+                                    let t = parse_txbody(tx.clone()).text()
+                                    if !t.is_empty() {
+                                        return .Some(t)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    for chr in e.children {
+        match chr {
+            .Element(c) => match placeholder_text_in(c.clone(), types) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn shape_blocks(s: Shape, mut out: Vec<str>) {
+    match s {
+        .AutoShape { text, .. } => {
+            let t = text.text()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+        .TextBox { text, .. } => {
+            let t = text.text()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+        .Table { table, .. } => {
+            for row in table.rows {
+                let line: str = ""
+                let first = true
+                for cell in row.cells {
+                    if !first {
+                        line.push(" | ")
+                    }
+                    first = false
+                    line.push(cell.text.text())
+                }
+                if !line.is_empty() {
+                    out.push(line)
+                }
+            }
+        }
+        .Group { children, .. } => {
+            for c in children.clone() {
+                shape_blocks(c.clone(), mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn Presentation.extract_text(prs: Presentation, include_notes: bool) -> Vec<SlideText> fails { PptxError } {
+    let out: Vec<SlideText> = Vec.new<SlideText>()
+    let i: u64 = 0u64
+    while i < prs.slides.len() {
+        let slide = Slide { index: i }
+        let doc = slide_doc(prs, i)?
+        let title = placeholder_text_in(doc.root.clone(), ["title", "ctrTitle"])
+        let blocks: Vec<str> = Vec.new<str>()
+        for sh in slide.shapes(prs)? {
+            shape_blocks(sh.clone(), mut blocks)
+        }
+        let notes: Option<str> = .None
+        if include_notes {
+            notes = slide.notes_text(prs)?
+        }
+        out.push(SlideText { slide_index: i, title, blocks, notes })
+        i += 1u64
+    }
+    out
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let found = haystack.split(needle.clone())
+    if found.len() == 0u64 { 0u64 } else { found.len() - 1u64 }
+}
+
+priv fn run_text_of(r: XmlElem) -> str {
+    match r.find("t") {
+        .Some(t) => t.text_content(),
+        .None => ""
+    }
+}
+
+priv fn with_run_text(r: XmlElem, text: str) -> XmlElem {
+    let t = XmlElem.new("a:t")
+    if !text.is_empty() {
+        t.append(.Text(text.clone()))
+    }
+    r.with_child_replaced("t", t)
+}
+
+priv fn replace_in_paragraph(p: XmlElem, find: str, replace: str, mut count: u64) -> XmlElem {
+    let concat: str = ""
+    for chr in p.children {
+        match chr {
+            .Element(c) => {
+                if c.named("r") || c.named("fld") {
+                    concat.push(run_text_of(c.clone()))
+                }
+            }
+            _ => {}
+        }
+    }
+    if count_occurrences(concat.clone(), find.clone()) == 0u64 {
+        return p.clone()
+    }
+    let replaced = concat.replace(find.clone(), replace.clone())
+    let n = count_occurrences(concat.clone(), find.clone())
+    count += n
+    let out = XmlElem { name: p.name.clone(), attrs: p.attrs.clone(), children: Vec.new<XmlNode>() }
+    let done = false
+    for chr in p.children {
+        match chr {
+            .Element(c) => {
+                if c.named("r") || c.named("fld") {
+                    if !done {
+                        out.children.push(.Element(with_run_text(c.clone(), replaced.clone())))
+                        done = true
+                    } else {
+                        out.children.push(.Element(with_run_text(c.clone(), "")))
+                    }
+                } else {
+                    out.children.push(.Element(replace_in_elem(c.clone(), find.clone(), replace.clone(), mut count)))
+                }
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    out
+}
+
+priv fn replace_in_elem(e: XmlElem, find: str, replace: str, mut count: u64) -> XmlElem {
+    if e.named("p") {
+        return replace_in_paragraph(e.clone(), find.clone(), replace.clone(), mut count)
+    }
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    for chr in e.children {
+        match chr {
+            .Element(c) => out.children.push(.Element(replace_in_elem(c.clone(), find.clone(), replace.clone(), mut count))),
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    out
+}
+
+/// Replace `find` with `replace` in slide text (including table cells), preserving
+/// the first run's formatting within each paragraph. Returns the number of
+/// replacements made. Notes slides and chart parts are not touched.
+pub fn Presentation.replace_text_in(mut prs: Presentation, find: str, replace: str, only_slide: Option<u64>) -> u64 fails { PptxError } {
+    if find.is_empty() {
+        fail PptxError.InvalidArgument { message: "find text must not be empty" }
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < prs.slides.len() {
+        let in_scope = match only_slide {
+            .Some(si) => si == i,
+            .None => true
+        }
+        if in_scope {
+            let before = count
+            let doc = prs.slides[i].doc.clone()
+            let new_root = replace_in_elem(doc.root.clone(), find.clone(), replace.clone(), mut count)
+            if count > before {
+                let new_doc = XmlDoc { root: new_root.clone(), has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+                prs.slides[i].doc = new_doc
+                prs.slides[i].dirty = true
+            }
+        }
+        i += 1u64
+    }
+    count
+}

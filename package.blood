@@ -1,0 +1,17 @@
+/// Pure-Blood PowerPoint (.pptx / PresentationML) library: create, read, edit,
+/// lossless round-trip, and SVG/PNG preview. Zero host capabilities: file access is
+/// supplied by the caller via `needs { std.sys.Fs }` on `open`/`save`.
+Package {
+    name: "blood_pptx"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

@@ -1,0 +1,85 @@
+namespace blood_pptx
+
+test "new deck defaults" {
+    let prs = Presentation.new()
+    assert prs.slide_count() == 0u64
+    assert prs.slide_width().raw == 12_192_000
+    assert prs.slide_height().raw == 6_858_000
+    assert prs.slide_layouts().len() == 1u64
+    assert prs.slide_layouts()[0].name == "Blank"
+    assert prs.slide_masters().len() == 1u64
+}
+
+test "slide add remove reorder" {
+    let prs = Presentation.new()
+    let a = prs.add_slide(0u64)?
+    assert a == 0u64
+    let b = prs.add_slide(0u64)?
+    assert b == 1u64
+    let c = prs.add_slide(0u64)?
+    assert c == 2u64
+    assert prs.slide_count() == 3u64
+    prs.reorder_slide(0u64, 2u64)?
+    assert prs.slide_count() == 3u64
+    prs.remove_slide(1u64)?
+    assert prs.slide_count() == 2u64
+    let failed = try {
+        prs.remove_slide(9u64)?
+        true
+    } catch { _ => false }
+    assert !failed
+}
+
+test "set slide size roundtrips" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    prs.set_slide_size(Emu { raw: 9_144_000 }, Emu { raw: 6_858_000 })
+    let back = Presentation.from_bytes(prs.to_bytes().view_of())?
+    assert back.slide_width().raw == 9_144_000
+    assert back.slide_count() == 1u64
+}
+
+test "core properties roundtrip" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let props = CoreProperties {}
+    props.title = .Some("Quarterly Results")
+    props.author = .Some("Aris")
+    props.keywords = .Some("pptx; blood")
+    prs.set_core_properties(props)
+    let back = Presentation.from_bytes(prs.to_bytes().view_of())?
+    let got = back.core_properties()
+    assert (got.title ?? "") == "Quarterly Results"
+    assert (got.author ?? "") == "Aris"
+    assert (got.keywords ?? "") == "pptx; blood"
+}
+
+test "invalid zip rejected" {
+    let ok = try {
+        let _p = Presentation.from_bytes(std.bytes.of_str("not a zip").view_of())?
+        true
+    } catch { _ => false }
+    assert !ok
+}
+
+test "open save with memfs" {
+    provide { std.sys.MemFs } {
+        let prs = Presentation.new()
+        prs.add_slide(0u64)?
+        prs.save("deck.pptx")?
+        let back = Presentation.open("deck.pptx")?
+        assert back.slide_count() == 1u64
+    }
+}
+
+test "unmodified decks roundtrip slide count" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    prs.add_slide(0u64)?
+    let bytes1 = prs.to_bytes()?
+    let back = Presentation.from_bytes(bytes1.view_of())?
+    assert back.slide_count() == 2u64
+    let bytes2 = back.to_bytes()?
+    let back2 = Presentation.from_bytes(bytes2.view_of())?
+    assert back2.slide_count() == 2u64
+}

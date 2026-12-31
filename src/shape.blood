@@ -1,0 +1,683 @@
+namespace blood_pptx
+
+@derive(Copy, Eq, Show)
+pub enum PresetGeometry {
+    Rect
+    RoundRect
+    Ellipse
+    Triangle
+    RightArrow
+    LeftArrow
+    Diamond
+    Line
+    Custom
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectorKind { Straight, Elbow, Curved }
+
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    None
+    Solid { color: RgbColor, alpha: u8 }
+    Inherited
+    RawPreserved
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineStyle {
+    pub color: Option<RgbColor> = .None
+    pub width: Emu = Emu { raw: 0 }
+    pub dashed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct CropRect {
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+}
+
+pub enum Shape {
+    AutoShape { id: u32, name: str, rect: Rect, preset: PresetGeometry, fill: Fill, line: LineStyle, text: TextFrame }
+    TextBox { id: u32, name: str, rect: Rect, fill: Fill, line: LineStyle, text: TextFrame }
+    Picture { id: u32, name: str, rect: Rect, rel_id: str, media_uri: str, crop: Option<CropRect> }
+    Table { id: u32, name: str, rect: Rect, table: Table }
+    Chart { id: u32, name: str, rect: Rect, rel_id: str, chart_uri: str, chart: Option<Chart> }
+    Group { id: u32, name: str, rect: Rect, child_offset: (Emu, Emu), child_extent: (Emu, Emu), children: Vec<Shape> }
+    Connector { id: u32, name: str, rect: Rect, kind: ConnectorKind, line: LineStyle, flip_h: bool, flip_v: bool }
+    Unknown { id: u32, name: str }
+}
+
+pub fn preset_from_prst(prst: str) -> PresetGeometry {
+    match prst {
+        "rect" => PresetGeometry.Rect,
+        "roundRect" => PresetGeometry.RoundRect,
+        "ellipse" => PresetGeometry.Ellipse,
+        "isoTri" => PresetGeometry.Triangle,
+        "diamond" => PresetGeometry.Diamond,
+        "rightArrow" => PresetGeometry.RightArrow,
+        "leftArrow" => PresetGeometry.LeftArrow,
+        "line" => PresetGeometry.Line,
+        _ => PresetGeometry.Custom
+    }
+}
+
+pub fn prst_name(p: PresetGeometry) -> str {
+    match p {
+        .Rect => "rect",
+        .RoundRect => "roundRect",
+        .Ellipse => "ellipse",
+        .Triangle => "isoTri",
+        .RightArrow => "rightArrow",
+        .LeftArrow => "leftArrow",
+        .Diamond => "diamond",
+        .Line => "line",
+        .Custom => "rect"
+    }
+}
+
+pub fn preset_prst(p: PresetGeometry) -> str {
+    prst_name(p)
+}
+
+/// Parse `a:xfrm` (off/ext, rot in 60000ths of a degree, flip flags).
+pub fn parse_xfrm(xfrm: XmlElem) -> (Rect, bool, bool) {
+    let rect = Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }
+    for chr in xfrm.children {
+        match chr {
+            .Element(c) => {
+                if c.named("off") {
+                    rect.left = parse_emu(c.get_attr("x") ?? "", 0)
+                    rect.top = parse_emu(c.get_attr("y") ?? "", 0)
+                } else if c.named("ext") {
+                    rect.width = parse_emu(c.get_attr("cx") ?? "", 0)
+                    rect.height = parse_emu(c.get_attr("cy") ?? "", 0)
+                }
+            }
+            _ => {}
+        }
+    }
+    match xfrm.get_attr("rot") {
+        .Some(v) => rect.rotation_deg = parse_i64_or(v, 0).to_f64() / 60000.0,
+        .None => {}
+    }
+    let flip_h = (xfrm.get_attr("flipH") ?? "") == "1"
+    let flip_v = (xfrm.get_attr("flipV") ?? "") == "1"
+    (rect, flip_h, flip_v)
+}
+
+priv fn build_xfrm(rect: Rect, flip_h: bool, flip_v: bool) -> XmlElem {
+    let xfrm = XmlElem.new("a:xfrm")
+    if rect.rotation_deg != 0.0 {
+        xfrm.set_attr("rot", "${(rect.rotation_deg * 60000.0).to_i64()}")
+    }
+    if flip_h {
+        xfrm.set_attr("flipH", "1")
+    }
+    if flip_v {
+        xfrm.set_attr("flipV", "1")
+    }
+    let off = XmlElem.new("a:off")
+    off.set_attr("x", emu_str(rect.left))
+    off.set_attr("y", emu_str(rect.top))
+    xfrm.append_elem(off)
+    let ext = XmlElem.new("a:ext")
+    ext.set_attr("cx", emu_str(rect.width))
+    ext.set_attr("cy", emu_str(rect.height))
+    xfrm.append_elem(ext)
+    xfrm
+}
+
+pub fn find_xfrm_rect(parent: XmlElem) -> Rect {
+    match parent.find("xfrm") {
+        .Some(x) => parse_xfrm(x.clone()).0,
+        .None => Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }
+    }
+}
+
+/// Fill from an `a:spPr`/`a:tcPr`-style element. Gradients degrade to their first stop.
+pub fn parse_fill(parent: XmlElem) -> Fill {
+    for chr in parent.children {
+        match chr {
+            .Element(c) => {
+                if c.named("noFill") {
+                    return Fill.None
+                }
+                if c.named("solidFill") {
+                    match solid_fill_color(c.clone()) {
+                        .Some((col, alpha)) => return Fill.Solid { color: col, alpha },
+                        .None => return Fill.Inherited
+                    }
+                }
+                if c.named("gradFill") {
+                    match c.find("gsLst") {
+                        .Some(gs) => {
+                            for g in gs.children {
+                                match g {
+                                    .Element(ge) => {
+                                        if ge.named("gs") {
+                                            match ge.find("srgbClr") {
+                                                .Some(srgb) => {
+                                                    let col = RgbColor.from_hex(srgb.get_attr("val") ?? "") ?? RgbColor { r: 0, g: 0, b: 0 }
+                                                    return Fill.Solid { color: col, alpha: 255u8 }
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return Fill.Inherited
+                        }
+                        .None => return Fill.Inherited
+                    }
+                }
+                if c.named("blipFill") || c.named("pattFill") || c.named("grpFill") {
+                    return Fill.RawPreserved
+                }
+            }
+            _ => {}
+        }
+    }
+    Fill.Inherited
+}
+
+pub fn build_fill(fill: Fill) -> Option<XmlElem> {
+    match fill {
+        .None => {
+            let e = XmlElem.new("a:noFill")
+            .Some(e)
+        }
+        .Solid { color, alpha } => {
+            let f = XmlElem.new("a:solidFill")
+            let clr = XmlElem.new("a:srgbClr")
+            clr.set_attr("val", RgbColor.to_hex(color))
+            if alpha != 255u8 {
+                let a = XmlElem.new("a:alpha")
+                a.set_attr("val", "${alpha.to_u64() * 100000u64 / 255u64}")
+                clr.append_elem(a)
+            }
+            f.append_elem(clr)
+            .Some(f)
+        }
+        .Inherited => .None,
+        .RawPreserved => .None
+    }
+}
+
+pub fn parse_line(sp_pr: XmlElem) -> LineStyle {
+    let style = LineStyle {}
+    match sp_pr.find("ln") {
+        .Some(ln) => {
+            match ln.get_attr("w") {
+                .Some(v) => style.width = parse_emu(v, 0),
+                .None => {}
+            }
+            for chr in ln.children {
+                match chr {
+                    .Element(c) => {
+                        if c.named("solidFill") {
+                            match solid_fill_color(c.clone()) {
+                                .Some((col, _a)) => style.color = .Some(col),
+                                .None => {}
+                            }
+                        } else if c.named("prstDash") {
+                            if (c.get_attr("val") ?? "solid") != "solid" {
+                                style.dashed = true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            style
+        }
+        .None => style
+    }
+}
+
+pub fn build_line(style: LineStyle) -> Option<XmlElem> {
+    if style.color.is_none() && style.width.raw == 0 && !style.dashed {
+        return .None
+    }
+    let ln = XmlElem.new("a:ln")
+    if style.width.raw != 0 {
+        ln.set_attr("w", emu_str(style.width))
+    }
+    match style.color {
+        .Some(col) => {
+            let f = XmlElem.new("a:solidFill")
+            let clr = XmlElem.new("a:srgbClr")
+            clr.set_attr("val", RgbColor.to_hex(col))
+            f.append_elem(clr)
+            ln.append_elem(f)
+        }
+        .None => {}
+    }
+    if style.dashed {
+        let dash = XmlElem.new("a:prstDash")
+        dash.set_attr("val", "dash")
+        ln.append_elem(dash)
+    }
+    .Some(ln)
+}
+
+/// `(id, name)` from the `p:cNvPr` of a shape element.
+pub fn shape_id_name(e: XmlElem) -> (u32, str) {
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if qn_local(c.name).starts_with("nv") {
+                    match c.find("cNvPr") {
+                        .Some(pr) => {
+                            let id = parse_i64_or(pr.get_attr("id") ?? "0", 0).to_u32()
+                            let name = pr.get_attr("name") ?? ""
+                            return (id, name)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (0u32, "")
+}
+
+pub fn is_shape_elem(e: XmlElem) -> bool {
+    match qn_local(e.name.clone()) {
+        "sp" | "pic" | "graphicFrame" | "grpSp" | "cxnSp" | "contentPart" => true,
+        _ => false
+    }
+}
+
+priv fn has_txbox(e: XmlElem) -> bool {
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if c.named("nvSpPr") {
+                    match c.find("cNvSpPr") {
+                        .Some(s) => {
+                            if (s.get_attr("txBox") ?? "") == "1" {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn parse_preset(sp_pr: XmlElem) -> PresetGeometry {
+    match sp_pr.find("prstGeom") {
+        .Some(g) => preset_from_prst(g.get_attr("prst") ?? "rect"),
+        .None => PresetGeometry.Custom
+    }
+}
+
+priv fn crop_frac(v: Option<str>) -> f64 {
+    match v {
+        .Some(x) => parse_i64_or(x, 0).to_f64() / 100000.0,
+        .None => 0.0
+    }
+}
+
+priv fn parse_crop(pic: XmlElem) -> Option<CropRect> {
+    match pic.find("blipFill") {
+        .Some(bf) => match bf.find("srcRect") {
+            .Some(sr) => {
+                .Some(CropRect {
+                    left: crop_frac(sr.get_attr("l")),
+                    top: crop_frac(sr.get_attr("t")),
+                    right: crop_frac(sr.get_attr("r")),
+                    bottom: crop_frac(sr.get_attr("b"))
+                })
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Parse one shape element into the public `Shape` snapshot. `rels` resolves
+/// picture/chart targets against `slide_uri`.
+pub fn parse_shape(e: XmlElem, rels: [Rel], slide_uri: str, archive: zip.Archive) -> Shape fails { PptxError } {
+    let id_name = shape_id_name(e.clone())
+    let sid = id_name.0
+    let sname = id_name.1.clone()
+    match qn_local(e.name.clone()) {
+        "sp" => {
+            let sp_pr = e.find("spPr") ?? XmlElem.new("p:spPr")
+            let rect = match e.find("spPr") {
+                .Some(s) => find_xfrm_rect(s.clone()),
+                .None => Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }
+            }
+            let fill = parse_fill(sp_pr.clone())
+            let line = parse_line(sp_pr.clone())
+            let text = match e.find("txBody") {
+                .Some(tx) => parse_txbody(tx.clone()),
+                .None => empty_text_frame()
+            }
+            if has_txbox(e.clone()) {
+                Shape.TextBox { id: sid, name: sname, rect, fill, line, text }
+            } else {
+                Shape.AutoShape { id: sid, name: sname, rect, preset: parse_preset(sp_pr.clone()), fill, line, text }
+            }
+        }
+        "pic" => {
+            let sp_pr = e.find("spPr") ?? XmlElem.new("p:spPr")
+            let rect = find_xfrm_rect(sp_pr.clone())
+            let rel_id: str = ""
+            match e.find("blipFill") {
+                .Some(bf) => match bf.find("blip") {
+                    .Some(b) => rel_id = b.get_attr("r:embed") ?? "",
+                    .None => {}
+                }
+                .None => {}
+            }
+            let media_uri: str = ""
+            match rel_find_by_id(rels, rel_id.clone()) {
+                .Some(r) => media_uri = resolve_target(slide_uri.clone(), r.target.clone()),
+                .None => {}
+            }
+            Shape.Picture { id: sid, name: sname, rect, rel_id, media_uri, crop: parse_crop(e.clone()) }
+        }
+        "cxnSp" => {
+            let sp_pr = e.find("spPr") ?? XmlElem.new("p:spPr")
+            let (rect, flip_h, flip_v) = match e.find("spPr") {
+                .Some(s) => match s.find("xfrm") {
+                    .Some(x) => parse_xfrm(x.clone()),
+                    .None => (Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }, false, false)
+                }
+                .None => (Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }, false, false)
+            }
+            Shape.Connector { id: sid, name: sname, rect, kind: ConnectorKind.Straight, line: parse_line(sp_pr.clone()), flip_h, flip_v }
+        }
+        "grpSp" => {
+            let grp_pr = e.find("grpSpPr") ?? XmlElem.new("p:grpSpPr")
+            let rect = find_xfrm_rect(grp_pr.clone())
+            let (choff, chext) = parse_group_child(grp_pr.clone())
+            let children: Vec<Shape> = Vec.new<Shape>()
+            for chr in e.children {
+                match chr {
+                    .Element(c) => {
+                        if is_shape_elem(c.clone()) {
+                            children.push(parse_shape(c.clone(), rels, slide_uri.clone(), archive)?)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Shape.Group { id: sid, name: sname, rect, child_offset: choff, child_extent: chext, children }
+        }
+        "graphicFrame" => {
+            let rect = find_xfrm_rect(e.clone())
+            parse_graphic_frame(e.clone(), sid, sname.clone(), rect, rels, slide_uri.clone(), archive)?
+        }
+        _ => Shape.Unknown { id: sid, name: sname.clone() }
+    }
+}
+
+priv fn parse_group_child(grp_pr: XmlElem) -> ((Emu, Emu), (Emu, Emu)) {
+    let choff = (Emu { raw: 0 }, Emu { raw: 0 })
+    let chext = (Emu { raw: 0 }, Emu { raw: 0 })
+    match grp_pr.find("xfrm") {
+        .Some(x) => {
+            for chr in x.children {
+                match chr {
+                    .Element(c) => {
+                        if c.named("chOff") {
+                            choff = (parse_emu(c.get_attr("x") ?? "", 0), parse_emu(c.get_attr("y") ?? "", 0))
+                        } else if c.named("chExt") {
+                            chext = (parse_emu(c.get_attr("cx") ?? "", 0), parse_emu(c.get_attr("cy") ?? "", 0))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    (choff, chext)
+}
+
+priv fn parse_graphic_frame(e: XmlElem, sid: u32, sname: str, rect: Rect, rels: [Rel], slide_uri: str, archive: zip.Archive) -> Shape fails { PptxError } {
+    let uri: str = ""
+    let chart_rid: str = ""
+    let first_elem: Option<XmlElem> = .None
+    match e.find("graphic") {
+        .Some(g) => match g.find("graphicData") {
+            .Some(gd) => {
+                uri = gd.get_attr("uri") ?? ""
+                match gd.first_element() {
+                    .Some(first) => {
+                        if first.named("chart") {
+                            chart_rid = first.get_attr("r:id") ?? ""
+                        }
+                        first_elem = .Some(first.clone())
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    if uri == "http://schemas.openxmlformats.org/drawingml/2006/table" {
+        match first_elem {
+            .Some(tbl) => {
+                return Shape.Table { id: sid, name: sname.clone(), rect, table: parse_table(tbl.clone()) }
+            }
+            .None => {}
+        }
+    }
+    if uri == "http://schemas.openxmlformats.org/drawingml/2006/chart" {
+        let chart_uri: str = ""
+        match rel_find_by_id(rels, chart_rid.clone()) {
+            .Some(r) => chart_uri = resolve_target(slide_uri.clone(), r.target.clone()),
+            .None => {}
+        }
+        let chart: Option<Chart> = .None
+        if !chart_uri.is_empty() {
+            match opc_get(archive, chart_uri.clone())? {
+                .Some(bytes) => {
+                    match try { Chart.parse_doc(XmlDoc.parse_part(bytes.view_of(), chart_uri.clone())?) } catch { _ => .None } {
+                        .Some(c) => chart = .Some(c),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return Shape.Chart { id: sid, name: sname.clone(), rect, rel_id: chart_rid, chart_uri, chart }
+    }
+    Shape.Unknown { id: sid, name: sname.clone() }
+}
+
+priv fn max_shape_id(tree: XmlElem) -> u32 {
+    let best: u32 = 1u32
+    for chr in tree.children {
+        match chr {
+            .Element(c) => {
+                if is_shape_elem(c.clone()) {
+                    let (id, _n) = shape_id_name(c.clone())
+                    if id > best {
+                        best = id
+                    }
+                    let sub = max_shape_id(c.clone())
+                    if sub > best {
+                        best = sub
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+pub fn next_shape_id(tree: XmlElem) -> u32 {
+    max_shape_id(tree.clone()) + 1u32
+}
+
+priv fn nv_pr(shape_local: str, sid: u32, name: str, txbox: bool) -> XmlElem {
+    let nv_name = match shape_local {
+        "pic" => "p:nvPicPr",
+        "graphicFrame" => "p:nvGraphicFramePr",
+        "cxnSp" => "p:nvCxnSpPr",
+        _ => "p:nvSpPr"
+    }
+    let nv = XmlElem.new(nv_name)
+    let cnv = XmlElem.new("p:cNvPr")
+    cnv.set_attr("id", "${sid}")
+    cnv.set_attr("name", name.clone())
+    nv.append_elem(cnv)
+    let cnv_kind = match shape_local {
+        "pic" => "p:cNvPicPr",
+        "graphicFrame" => "p:cNvGraphicFramePr",
+        "cxnSp" => "p:cNvCxnSpPr",
+        _ => "p:cNvSpPr"
+    }
+    let inner = XmlElem.new(cnv_kind)
+    if txbox && shape_local == "sp" {
+        inner.set_attr("txBox", "1")
+    }
+    if shape_local == "graphicFrame" {
+        let locks = XmlElem.new("a:graphicFrameLocks")
+        locks.set_attr("noGrp", "1")
+        inner.append_elem(locks)
+    }
+    nv.append_elem(inner)
+    let nvpr = XmlElem.new("p:nvPr")
+    nv.append_elem(nvpr)
+    nv
+}
+
+pub fn build_sp_pr(rect: Rect, preset: PresetGeometry, fill: Fill, line: LineStyle) -> XmlElem {
+    let sp_pr = XmlElem.new("p:spPr")
+    sp_pr.append_elem(build_xfrm(rect.clone(), false, false))
+    let geom = XmlElem.new("a:prstGeom")
+    geom.set_attr("prst", preset_prst(preset))
+    let av = XmlElem.new("a:avLst")
+    geom.append_elem(av)
+    sp_pr.append_elem(geom)
+    match build_fill(fill) {
+        .Some(f) => sp_pr.append_elem(f),
+        .None => {}
+    }
+    match build_line(line) {
+        .Some(l) => sp_pr.append_elem(l),
+        .None => {}
+    }
+    sp_pr
+}
+
+pub fn build_textbox_shape(sid: u32, name: str, rect: Rect, fill: Fill, line: LineStyle, tf: TextFrame) -> XmlElem {
+    let sp = XmlElem.new("p:sp")
+    sp.append_elem(nv_pr("sp", sid, name.clone(), true))
+    sp.append_elem(build_sp_pr(rect.clone(), PresetGeometry.Rect, fill, line))
+    sp.append_elem(build_txbody(tf.clone()))
+    sp
+}
+
+pub fn build_autoshape(sid: u32, name: str, preset: PresetGeometry, rect: Rect, fill: Fill, line: LineStyle, tf: TextFrame) -> XmlElem {
+    let sp = XmlElem.new("p:sp")
+    sp.append_elem(nv_pr("sp", sid, name.clone(), false))
+    sp.append_elem(build_sp_pr(rect.clone(), preset, fill, line))
+    sp.append_elem(build_txbody(tf.clone()))
+    sp
+}
+
+pub fn build_connector_shape(sid: u32, name: str, kind: ConnectorKind, rect: Rect, line: LineStyle) -> XmlElem {
+    let sp = XmlElem.new("p:cxnSp")
+    sp.append_elem(nv_pr("cxnSp", sid, name.clone(), false))
+    let sp_pr = XmlElem.new("p:spPr")
+    sp_pr.append_elem(build_xfrm(rect.clone(), false, false))
+    let geom = XmlElem.new("a:prstGeom")
+    geom.set_attr("prst", "line")
+    let av = XmlElem.new("a:avLst")
+    geom.append_elem(av)
+    sp_pr.append_elem(geom)
+    match build_line(line) {
+        .Some(l) => sp_pr.append_elem(l),
+        .None => {}
+    }
+    sp.append_elem(sp_pr)
+    let _ = kind
+    sp
+}
+
+pub fn build_picture_shape(sid: u32, name: str, rect: Rect, rid: str, crop: Option<CropRect>) -> XmlElem {
+    let pic = XmlElem.new("p:pic")
+    pic.append_elem(nv_pr("pic", sid, name.clone(), false))
+    let bf = XmlElem.new("p:blipFill")
+    let blip = XmlElem.new("a:blip")
+    blip.set_attr("r:embed", rid.clone())
+    bf.append_elem(blip)
+    let stretch = XmlElem.new("a:stretch")
+    let fill_rect = XmlElem.new("a:fillRect")
+    stretch.append_elem(fill_rect)
+    bf.append_elem(stretch)
+    match crop {
+        .Some(c) => {
+            let sr = XmlElem.new("a:srcRect")
+            if c.left != 0.0 {
+                sr.set_attr("l", "${(c.left * 100000.0).to_i64()}")
+            }
+            if c.top != 0.0 {
+                sr.set_attr("t", "${(c.top * 100000.0).to_i64()}")
+            }
+            if c.right != 0.0 {
+                sr.set_attr("r", "${(c.right * 100000.0).to_i64()}")
+            }
+            if c.bottom != 0.0 {
+                sr.set_attr("b", "${(c.bottom * 100000.0).to_i64()}")
+            }
+            bf.append_elem(sr)
+        }
+        .None => {}
+    }
+    pic.append_elem(bf)
+    let sp_pr = XmlElem.new("p:spPr")
+    sp_pr.append_elem(build_xfrm(rect.clone(), false, false))
+    let geom = XmlElem.new("a:prstGeom")
+    geom.set_attr("prst", "rect")
+    geom.append_elem(XmlElem.new("a:avLst"))
+    sp_pr.append_elem(geom)
+    pic.append_elem(sp_pr)
+    pic
+}
+
+pub fn build_graphic_frame(sid: u32, name: str, rect: Rect, data_uri: str, data: XmlElem) -> XmlElem {
+    let gf = XmlElem.new("p:graphicFrame")
+    gf.append_elem(nv_pr("graphicFrame", sid, name.clone(), false))
+    let xfrm = XmlElem.new("p:xfrm")
+    let off = XmlElem.new("a:off")
+    off.set_attr("x", emu_str(rect.left))
+    off.set_attr("y", emu_str(rect.top))
+    xfrm.append_elem(off)
+    let ext = XmlElem.new("a:ext")
+    ext.set_attr("cx", emu_str(rect.width))
+    ext.set_attr("cy", emu_str(rect.height))
+    xfrm.append_elem(ext)
+    gf.append_elem(xfrm)
+    let graphic = XmlElem.new("a:graphic")
+    let gd = XmlElem.new("a:graphicData")
+    gd.set_attr("uri", data_uri.clone())
+    gd.append_elem(data)
+    graphic.append_elem(gd)
+    gf.append_elem(graphic)
+    gf
+}
+
+/// Default names mirroring the ones PowerPoint assigns.
+pub fn default_shape_name(prefix: str, sid: u32) -> str {
+    "$prefix $sid"
+}

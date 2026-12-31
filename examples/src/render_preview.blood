@@ -1,0 +1,24 @@
+namespace blood_pptx_examples.render_preview
+
+priv fn run(path: str, out_path: str, slide_n: u64) -> () needs { std.sys.Fs, std.sys.Stdio } fails { blood_pptx.PptxError } {
+    let prs = blood_pptx.Presentation.open(path.clone())?
+    let opts = blood_pptx.preview.PreviewOptions { width_px: 1280u32, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+    let png = blood_pptx.preview.render_slide_png(prs, slide_n, opts.clone())?
+    try { std.sys.Fs.write(out_path.clone(), png)? } catch { e => fail blood_pptx.PptxError.Io { err: e } }
+    std.sys.Stdio.write_out("wrote $out_path (${prs.slide_count()} slides total)\n") ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let path = if args.len() > 0u64 { args[0].clone() } else { "create_deck.pptx" }
+    let out_path = if args.len() > 1u64 { args[1].clone() } else { "preview.png" }
+    let slide_n = if args.len() > 2u64 { blood_pptx.parse_u64_or(args[2].clone(), 1u64) } else { 1u64 }
+    let idx = if slide_n == 0u64 { 0u64 } else { slide_n - 1u64 }
+    try {
+        run(path.clone(), out_path.clone(), idx)?
+        0u8
+    } catch { e => {
+        std.sys.Stdio.eprintln("render_preview: $e")
+        1u8
+    } }
+}

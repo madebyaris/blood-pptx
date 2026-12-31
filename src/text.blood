@@ -1,0 +1,489 @@
+namespace blood_pptx
+
+@derive(Copy, Eq, Show)
+pub enum Alignment { Left, Center, Right, Justify }
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Top, Middle, Bottom }
+
+@derive(Eq, Show)
+pub enum BulletStyle {
+    None
+    Char { ch: str }
+    AutoNum { scheme: str, start_at: u32 }
+}
+
+@derive(Eq, Show)
+pub struct FontStyle {
+    pub name: Option<str> = .None
+    pub size_pt: Option<f64> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub color: Option<RgbColor> = .None
+}
+
+@derive(Eq, Show)
+pub struct Run {
+    pub text: str
+    pub font: FontStyle = FontStyle {}
+}
+
+@derive(Eq, Show)
+pub struct Paragraph {
+    pub runs: Vec<Run>
+    pub alignment: Option<Alignment> = .None
+    pub level: u8 = 0
+    pub bullet: BulletStyle = .None
+    pub space_before_pt: Option<f64> = .None
+    pub space_after_pt: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct TextFrame {
+    pub paragraphs: Vec<Paragraph>
+    pub word_wrap: bool = true
+    pub anchor: Anchor = .Top
+    pub margin_left: Emu = Emu { raw: 91_440 }
+    pub margin_right: Emu = Emu { raw: 91_440 }
+    pub margin_top: Emu = Emu { raw: 45_720 }
+    pub margin_bottom: Emu = Emu { raw: 45_720 }
+}
+
+/// Single-paragraph, single-run frame holding `text`.
+pub fn TextFrame.plain(text: str) -> TextFrame {
+    TextFrame {
+        paragraphs: [Paragraph { runs: [Run { text: text.clone(), font: FontStyle {} }] }],
+        word_wrap: true,
+        anchor: .Top,
+        margin_left: Emu { raw: 91_440 },
+        margin_right: Emu { raw: 91_440 },
+        margin_top: Emu { raw: 45_720 },
+        margin_bottom: Emu { raw: 45_720 }
+    }
+}
+
+pub fn empty_text_frame() -> TextFrame {
+    TextFrame {
+        paragraphs: [Paragraph { runs: Vec.new<Run>() }],
+        word_wrap: true,
+        anchor: .Top,
+        margin_left: Emu { raw: 91_440 },
+        margin_right: Emu { raw: 91_440 },
+        margin_top: Emu { raw: 45_720 },
+        margin_bottom: Emu { raw: 45_720 }
+    }
+}
+
+/// Paragraphs joined by newlines, runs concatenated.
+pub fn TextFrame.text(tf: TextFrame) -> str {
+    let out: str = ""
+    let first = true
+    for p in tf.paragraphs {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        for r in p.runs {
+            out.push(r.text.clone())
+        }
+    }
+    out
+}
+
+pub fn scheme_color(name: str) -> Option<RgbColor> {
+    match name {
+        "bg1" | "lt1" => .Some(RgbColor { r: 255, g: 255, b: 255 }),
+        "tx1" | "dk1" => .Some(RgbColor { r: 0, g: 0, b: 0 }),
+        "bg2" | "lt2" => .Some(RgbColor { r: 238, g: 236, b: 225 }),
+        "tx2" | "dk2" => .Some(RgbColor { r: 31, g: 73, b: 125 }),
+        "accent1" => .Some(RgbColor { r: 79, g: 129, b: 189 }),
+        "accent2" => .Some(RgbColor { r: 192, g: 80, b: 77 }),
+        "accent3" => .Some(RgbColor { r: 155, g: 187, b: 89 }),
+        "accent4" => .Some(RgbColor { r: 128, g: 100, b: 162 }),
+        "accent5" => .Some(RgbColor { r: 75, g: 172, b: 198 }),
+        "accent6" => .Some(RgbColor { r: 247, g: 150, b: 70 }),
+        "hlink" => .Some(RgbColor { r: 0, g: 0, b: 255 }),
+        "folHlink" => .Some(RgbColor { r: 128, g: 0, b: 128 }),
+        _ => .None
+    }
+}
+
+/// Color from a solidFill element (`a:solidFill/a:srgbClr` or `a:schemeClr`), if simple.
+pub fn solid_fill_color(fill: XmlElem) -> Option<(RgbColor, u8)> {
+    for chr in fill.children {
+        match chr {
+            .Element(c) => {
+                if c.named("srgbClr") {
+                    let col = RgbColor.from_hex(c.get_attr("val") ?? "") ?? RgbColor { r: 0, g: 0, b: 0 }
+                    let alpha: u8 = 255u8
+                    for sub in c.children {
+                        match sub {
+                            .Element(s) => {
+                                if s.named("alpha") {
+                                    let v = parse_i64_or(s.get_attr("val") ?? "", 100_000)
+                                    alpha = (v * 255 / 100_000).to_u8()
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return .Some((col, alpha))
+                }
+                if c.named("schemeClr") {
+                    let col = scheme_color(c.get_attr("val") ?? "") ?? RgbColor { r: 0, g: 0, b: 0 }
+                    return .Some((col, 255u8))
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn find_child_local(e: XmlElem, local: str) -> Option<XmlElem> {
+    e.find(local)
+}
+
+pub fn parse_run(r: XmlElem) -> Run {
+    let font = FontStyle {}
+    let text: str = ""
+    for chr in r.children {
+        match chr {
+            .Element(c) => {
+                if c.named("rPr") {
+                    font = parse_rpr(c.clone())
+                } else if c.named("t") {
+                    text = c.text_content()
+                }
+            }
+            _ => {}
+        }
+    }
+    Run { text, font }
+}
+
+pub fn parse_rpr(rpr: XmlElem) -> FontStyle {
+    let font = FontStyle {}
+    match rpr.get_attr("sz") {
+        .Some(v) => font.size_pt = .Some(parse_i64_or(v, 1800).to_f64() / 100.0),
+        .None => {}
+    }
+    match rpr.get_attr("b") {
+        .Some(v) => font.bold = .Some(v == "1" || v == "true"),
+        .None => {}
+    }
+    match rpr.get_attr("i") {
+        .Some(v) => font.italic = .Some(v == "1" || v == "true"),
+        .None => {}
+    }
+    match rpr.get_attr("u") {
+        .Some(_) => font.underline = .Some(true),
+        .None => {}
+    }
+    for chr in rpr.children {
+        match chr {
+            .Element(c) => {
+                if c.named("latin") {
+                    match c.get_attr("typeface") {
+                        .Some(t) => {
+                            if !t.is_empty() {
+                                font.name = .Some(t)
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if c.named("solidFill") {
+                    match solid_fill_color(c.clone()) {
+                        .Some((col, _a)) => font.color = .Some(col),
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    font
+}
+
+pub fn parse_paragraph(p: XmlElem) -> Paragraph {
+    let para = Paragraph { runs: Vec.new<Run>(), alignment: .None, level: 0, bullet: .None, space_before_pt: .None, space_after_pt: .None }
+    for chr in p.children {
+        match chr {
+            .Element(c) => {
+                if c.named("pPr") {
+                    parse_ppr(c.clone(), mut para)
+                } else if c.named("r") || c.named("fld") {
+                    para.runs.push(parse_run(c.clone()))
+                } else if c.named("br") {
+                    para.runs.push(Run { text: "\n", font: FontStyle {} })
+                }
+            }
+            _ => {}
+        }
+    }
+    para
+}
+
+priv fn parse_ppr(ppr: XmlElem, mut para: Paragraph) {
+    match ppr.get_attr("lvl") {
+        .Some(v) => para.level = parse_i64_or(v, 0).to_u8(),
+        .None => {}
+    }
+    match ppr.get_attr("algn") {
+        .Some(v) => {
+            para.alignment = .Some(match v {
+                "ctr" => Alignment.Center,
+                "r" => Alignment.Right,
+                "just" => Alignment.Justify,
+                _ => Alignment.Left
+            })
+        }
+        .None => {}
+    }
+    for chr in ppr.children {
+        match chr {
+            .Element(c) => {
+                if c.named("buChar") {
+                    para.bullet = .Char { ch: c.get_attr("char") ?? "•" }
+                } else if c.named("buAutoNum") {
+                    para.bullet = .AutoNum { scheme: c.get_attr("type") ?? "arabicPeriod", start_at: parse_i64_or(c.get_attr("startAt") ?? "1", 1).to_u32() }
+                } else if c.named("buNone") {
+                    para.bullet = .None
+                } else if c.named("spcBef") {
+                    match c.find("spcPts") {
+                        .Some(s) => para.space_before_pt = .Some(parse_i64_or(s.get_attr("val") ?? "", 0).to_f64() / 100.0),
+                        .None => {}
+                    }
+                } else if c.named("spcAft") {
+                    match c.find("spcPts") {
+                        .Some(s) => para.space_after_pt = .Some(parse_i64_or(s.get_attr("val") ?? "", 0).to_f64() / 100.0),
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn parse_txbody(tx: XmlElem) -> TextFrame {
+    let tf = TextFrame {
+        paragraphs: Vec.new<Paragraph>(),
+        word_wrap: true,
+        anchor: .Top,
+        margin_left: Emu { raw: 91_440 },
+        margin_right: Emu { raw: 91_440 },
+        margin_top: Emu { raw: 45_720 },
+        margin_bottom: Emu { raw: 45_720 }
+    }
+    for chr in tx.children {
+        match chr {
+            .Element(c) => {
+                if c.named("bodyPr") {
+                    parse_body_pr(c.clone(), mut tf)
+                } else if c.named("p") {
+                    tf.paragraphs.push(parse_paragraph(c.clone()))
+                }
+            }
+            _ => {}
+        }
+    }
+    if tf.paragraphs.is_empty() {
+        tf.paragraphs.push(Paragraph { runs: Vec.new<Run>() })
+    }
+    tf
+}
+
+priv fn parse_body_pr(body_pr: XmlElem, mut tf: TextFrame) {
+    match body_pr.get_attr("wrap") {
+        .Some(v) => {
+            if v == "none" {
+                tf.word_wrap = false
+            }
+        }
+        .None => {}
+    }
+    match body_pr.get_attr("lIns") {
+        .Some(v) => tf.margin_left = parse_emu(v, 91_440),
+        .None => {}
+    }
+    match body_pr.get_attr("rIns") {
+        .Some(v) => tf.margin_right = parse_emu(v, 91_440),
+        .None => {}
+    }
+    match body_pr.get_attr("tIns") {
+        .Some(v) => tf.margin_top = parse_emu(v, 45_720),
+        .None => {}
+    }
+    match body_pr.get_attr("bIns") {
+        .Some(v) => tf.margin_bottom = parse_emu(v, 45_720),
+        .None => {}
+    }
+    match body_pr.get_attr("anchor") {
+        .Some(v) => {
+            tf.anchor = match v {
+                "ctr" => Anchor.Middle,
+                "b" => Anchor.Bottom,
+                _ => Anchor.Top
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn build_rpr(font: FontStyle) -> XmlElem {
+    let rpr = XmlElem.new("a:rPr")
+    rpr.set_attr("lang", "en-US")
+    match font.size_pt {
+        .Some(pt) => rpr.set_attr("sz", "${(pt * 100.0).to_i64()}")
+        .None => {}
+    }
+    match font.bold {
+        .Some(b) => rpr.set_attr("b", if b { "1" } else { "0" }),
+        .None => {}
+    }
+    match font.italic {
+        .Some(b) => rpr.set_attr("i", if b { "1" } else { "0" }),
+        .None => {}
+    }
+    match font.underline {
+        .Some(b) => {
+            if b {
+                rpr.set_attr("u", "sng")
+            }
+        }
+        .None => {}
+    }
+    match font.color {
+        .Some(col) => {
+            let fill = XmlElem.new("a:solidFill")
+            let clr = XmlElem.new("a:srgbClr")
+            clr.set_attr("val", RgbColor.to_hex(col))
+            fill.append_elem(clr)
+            rpr.append_elem(fill)
+        }
+        .None => {}
+    }
+    match font.name {
+        .Some(n) => {
+            if !n.is_empty() {
+                let latin = XmlElem.new("a:latin")
+                latin.set_attr("typeface", n.clone())
+                rpr.append_elem(latin)
+            }
+        }
+        .None => {}
+    }
+    rpr
+}
+
+pub fn build_run(text: str, font: FontStyle) -> XmlElem {
+    let r = XmlElem.new("a:r")
+    r.append_elem(build_rpr(font.clone()))
+    let t = XmlElem.new("a:t")
+    if !text.is_empty() {
+        t.append(.Text(text.clone()))
+    }
+    r.append_elem(t)
+    r
+}
+
+pub fn build_paragraph(para: Paragraph) -> XmlElem {
+    let p = XmlElem.new("a:p")
+    let needs_ppr = para.level > 0 || para.alignment.is_some() || para.bullet != .None || para.space_before_pt.is_some() || para.space_after_pt.is_some()
+    if needs_ppr {
+        let ppr = XmlElem.new("a:pPr")
+        ppr.set_attr("lvl", "${para.level}")
+        match para.alignment {
+            .Some(a) => ppr.set_attr("algn", match a {
+                .Left => "l",
+                .Center => "ctr",
+                .Right => "r",
+                .Justify => "just"
+            }),
+            .None => {}
+        }
+        match para.bullet {
+            .Char { ch } => {
+                let bu = XmlElem.new("a:buChar")
+                bu.set_attr("char", ch.clone())
+                ppr.append_elem(bu)
+            }
+            .AutoNum { scheme, start_at } => {
+                let bu = XmlElem.new("a:buAutoNum")
+                bu.set_attr("type", scheme.clone())
+                if start_at != 1u32 {
+                    bu.set_attr("startAt", "${start_at}")
+                }
+                ppr.append_elem(bu)
+            }
+            .None => {
+                let bu = XmlElem.new("a:buNone")
+                ppr.append_elem(bu)
+            }
+        }
+        match para.space_before_pt {
+            .Some(pt) => {
+                let spc = XmlElem.new("a:spcBef")
+                let pts = XmlElem.new("a:spcPts")
+                pts.set_attr("val", "${(pt * 100.0).to_i64()}")
+                spc.append_elem(pts)
+                ppr.append_elem(spc)
+            }
+            .None => {}
+        }
+        match para.space_after_pt {
+            .Some(pt) => {
+                let spc = XmlElem.new("a:spcAft")
+                let pts = XmlElem.new("a:spcPts")
+                pts.set_attr("val", "${(pt * 100.0).to_i64()}")
+                spc.append_elem(pts)
+                ppr.append_elem(spc)
+            }
+            .None => {}
+        }
+        p.append_elem(ppr)
+    }
+    for r in para.runs {
+        p.append_elem(build_run(r.text.clone(), r.font.clone()))
+    }
+    if para.runs.is_empty() {
+        let end = XmlElem.new("a:endParaRPr")
+        end.set_attr("lang", "en-US")
+        p.append_elem(end)
+    }
+    p
+}
+
+pub fn build_txbody(tf: TextFrame) -> XmlElem {
+    let tx = XmlElem.new("p:txBody")
+    let body_pr = XmlElem.new("a:bodyPr")
+    body_pr.set_attr("wrap", if tf.word_wrap { "square" } else { "none" })
+    body_pr.set_attr("lIns", emu_str(tf.margin_left))
+    body_pr.set_attr("rIns", emu_str(tf.margin_right))
+    body_pr.set_attr("tIns", emu_str(tf.margin_top))
+    body_pr.set_attr("bIns", emu_str(tf.margin_bottom))
+    body_pr.set_attr("anchor", match tf.anchor {
+        .Top => "t",
+        .Middle => "ctr",
+        .Bottom => "b"
+    })
+    tx.append_elem(body_pr)
+    let lst = XmlElem.new("a:lstStyle")
+    tx.append_elem(lst)
+    if tf.paragraphs.is_empty() {
+        tx.append_elem(build_paragraph(Paragraph { runs: Vec.new<Run>() }))
+    }
+    for p in tf.paragraphs {
+        tx.append_elem(build_paragraph(p.clone()))
+    }
+    tx
+}
+
+/// Table-cell style `a:txBody` (same shape, `p:` prefix not needed inside `a:tc`).
+pub fn build_cell_txbody(tf: TextFrame) -> XmlElem {
+    let tx = build_txbody(tf.clone())
+    tx.name = "a:txBody"
+    tx
+}

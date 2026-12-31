@@ -1,0 +1,114 @@
+namespace blood_pptx
+
+test "picture embedding and native size" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let img = image.Image { w: 4u32, h: 2u32, pixels: Vec.filled<u8>(32u64, 200u8) }
+    let png = image.png_encode(img)?
+    let id = slide.add_picture(mut prs, png.view_of(), Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 })?
+    let shapes = slide.shapes(prs)?
+    assert shapes.len() == 1u64
+    match shapes[0] {
+        .Picture { id: pid, media_uri, rect, .. } => {
+            assert pid.to_u64() == id
+            assert media_uri == "ppt/media/image1.png"
+            assert rect.width.raw == 4 * 9525
+            assert rect.height.raw == 2 * 9525
+        }
+        _ => assert false
+    }
+    let id2 = slide.add_picture(mut prs, png.view_of(), Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 914400 }, height: Emu { raw: 914400 }, rotation_deg: 0.0 })?
+    let shapes2 = slide.shapes(prs)?
+    match shapes2[1] {
+        .Picture { media_uri, .. } => assert media_uri == "ppt/media/image1.png",
+        _ => assert false
+    }
+    let _ = id2
+}
+
+test "table edit and merge" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let rect = Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 3657600 }, height: Emu { raw: 1828800 }, rotation_deg: 0.0 }
+    let id = slide.add_table(mut prs, 2u64, 3u64, rect.clone())?
+    let table = empty_table(2u64, 3u64, rect.clone())
+    table.set_cell_text(0u64, 0u64, "A1")?
+    table.set_cell_text(1u64, 2u64, "B2")?
+    table.merge_cells(0u64, 1u64, 1u64, 2u64)?
+    let anchor = table.cell(0u64, 1u64) ?? Cell { text: empty_text_frame() }
+    assert anchor.col_span == 2u32
+    assert anchor.row_span == 2u32
+    let covered = table.cell(1u64, 2u64) ?? Cell { text: empty_text_frame() }
+    assert covered.h_merge
+    assert covered.v_merge
+    let bad = try {
+        table.set_cell_text(9u64, 0u64, "x")?
+        true
+    } catch { _ => false }
+    assert !bad
+    slide.set_shape_table(mut prs, id.to_u32(), table.clone())?
+    let shapes = slide.shapes(prs)?
+    match shapes[0] {
+        .Table { table: t, .. } => {
+            assert t.rows.len() == 2u64
+            assert (t.cell(0u64, 0u64) ?? Cell { text: empty_text_frame() }).text.text() == "A1"
+            assert (t.cell(1u64, 2u64) ?? Cell { text: empty_text_frame() }).text.text() == "B2"
+            assert (t.cell(0u64, 1u64) ?? Cell { text: empty_text_frame() }).col_span == 2u32
+        }
+        _ => assert false
+    }
+}
+
+test "charts bar line pie" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let rect = Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 3657600 }, height: Emu { raw: 2743200 }, rotation_deg: 0.0 }
+    let data = CategoryChartData {
+        categories: ["A", "B"],
+        series: [ChartSeries { name: "S1", values: [3.0, 5.0] }]
+    }
+    let b = slide.add_chart(mut prs, ChartKind.ColumnClustered, data.clone(), rect.clone())?
+    let l = slide.add_chart(mut prs, ChartKind.Line, data.clone(), rect.clone())?
+    let p = slide.add_chart(mut prs, ChartKind.Pie, data.clone(), rect.clone())?
+    let shapes = slide.shapes(prs)?
+    assert shapes.len() == 3u64
+    match shapes[0] {
+        .Chart { id, chart, .. } => {
+            assert id.to_u64() == b
+            let c = chart ?? Chart { kind: ChartKind.Pie, data: data.clone() }
+            assert c.kind == ChartKind.ColumnClustered
+            assert c.data.series[0].name == "S1"
+            assert c.data.series[0].values[1] == 5.0
+            assert c.data.categories[0] == "A"
+        }
+        _ => assert false
+    }
+    match shapes[1] {
+        .Chart { id, chart, .. } => {
+            assert id.to_u64() == l
+            assert (chart ?? Chart { kind: ChartKind.Pie, data: data.clone() }).kind == ChartKind.Line
+        }
+        _ => assert false
+    }
+    match shapes[2] {
+        .Chart { id, chart, .. } => {
+            assert id.to_u64() == p
+            assert (chart ?? Chart { kind: ChartKind.ColumnClustered, data: data.clone() }).kind == ChartKind.Pie
+        }
+        _ => assert false
+    }
+}
+
+test "embedded xlsx opens as zip" {
+    let data = CategoryChartData {
+        categories: ["A"],
+        series: [ChartSeries { name: "S", values: [1.0] }]
+    }
+    let bytes = build_embedded_xlsx(data)
+    let arch = zip.Archive.from_bytes(bytes.view_of())?
+    assert zip.Archive.find(arch, "xl/workbook.xml").is_some()
+    assert zip.Archive.find(arch, "xl/worksheets/sheet1.xml").is_some()
+}

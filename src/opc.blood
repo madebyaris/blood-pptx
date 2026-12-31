@@ -1,0 +1,302 @@
+namespace blood_pptx
+
+/// One OPC relationship (`Relationship` element in a `.rels` part).
+@derive(Eq, Show)
+pub struct Rel {
+    pub id: str
+    pub typ: str
+    pub target: str
+    pub target_mode: str
+}
+
+pub const REL_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+pub const REL_OFFICE_DOCUMENT: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+pub const REL_SLIDE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+pub const REL_SLIDE_LAYOUT: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
+pub const REL_SLIDE_MASTER: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
+pub const REL_THEME: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+pub const REL_IMAGE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+pub const REL_CHART: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
+pub const REL_PACKAGE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package"
+pub const REL_NOTES_SLIDE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"
+pub const REL_NOTES_MASTER: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster"
+pub const REL_CORE_PROPERTIES: str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+
+/// `_rels/.rels` for the package root, or `ppt/slides/_rels/slide1.xml.rels` for a part.
+pub fn rels_path_for(part_uri: str) -> str {
+    if part_uri.is_empty() {
+        return "_rels/.rels"
+    }
+    let dir = part_dir(part_uri)
+    let file = part_file(part_uri)
+    "${dir}_rels/${file}.rels"
+}
+
+pub fn part_dir(part_uri: str) -> str {
+    let i: u64 = part_uri.len()
+    while i > 0u64 {
+        if part_uri[i - 1..i] == "/" {
+            return part_uri[0..i].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+pub fn part_file(part_uri: str) -> str {
+    let dir = part_dir(part_uri)
+    part_uri[dir.len()..].clone()
+}
+
+/// Normalize a relationship target against the source part URI, resolving `.`/`..`
+/// and stripping a leading `/` (absolute OPC target).
+pub fn resolve_target(source_uri: str, target: str) -> str {
+    if target.starts_with("/") {
+        return target[1..].clone()
+    }
+    let segs: Vec<str> = Vec.new<str>()
+    if !source_uri.is_empty() {
+        for part in part_dir(source_uri).split("/") {
+            if !part.is_empty() {
+                segs.push(part.clone())
+            }
+        }
+    }
+    for part in target.split("/") {
+        if part == ".." {
+            if segs.len() > 0u64 {
+                let _ = segs.try_remove(segs.len() - 1u64)
+            }
+        } else if !part.is_empty() && part != "." {
+            segs.push(part.clone())
+        }
+    }
+    std.text.join(segs, "/")
+}
+
+/// Inverse of resolve_target: relative target from source part to an absolute part URI.
+pub fn relative_target(source_uri: str, target_uri: str) -> str {
+    let src_dir: Vec<str> = Vec.new<str>()
+    if !source_uri.is_empty() {
+        for part in part_dir(source_uri).split("/") {
+            if !part.is_empty() {
+                src_dir.push(part.clone())
+            }
+        }
+    }
+    let tgt: Vec<str> = Vec.new<str>()
+    for part in target_uri.split("/") {
+        if !part.is_empty() {
+            tgt.push(part.clone())
+        }
+    }
+    let common: u64 = 0u64
+    while common < src_dir.len() && common < tgt.len() && src_dir[common] == tgt[common] {
+        common += 1
+    }
+    let ups: str = ""
+    let i = common
+    while i < src_dir.len() {
+        ups.push("../")
+        i += 1
+    }
+    "${ups}${std.text.join(tgt.slice(common, tgt.len()), "/")}"
+}
+
+/// Case-insensitive exact entry lookup (OPC part URIs are case-insensitive).
+pub fn opc_find(archive: zip.Archive, path: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(path)
+    let want_trim = if want.starts_with("/") { want[1..].clone() } else { want }
+    for e in zip.Archive.entries(archive) {
+        if std.text.ascii_lower_str(e.path.clone()) == want_trim {
+            return .Some(e.path.clone())
+        }
+    }
+    .None
+}
+
+pub fn opc_has(archive: zip.Archive, path: str) -> bool {
+    opc_find(archive, path).is_some()
+}
+
+pub fn opc_get(archive: zip.Archive, path: str) -> Option<Vec<u8>> fails { PptxError } {
+    match opc_find(archive, path) {
+        .Some(actual) => {
+            let bytes = try { zip.Archive.bytes(archive, actual.clone(), zip.Options.default())? } catch { e => fail PptxError.Zip { err: e } }
+            .Some(bytes)
+        }
+        .None => .None
+    }
+}
+
+pub fn opc_put(mut archive: zip.Archive, path: str, plain: [u8], method: zip.Method) -> () fails { PptxError } {
+    try { zip.Archive.put(mut archive, path.clone(), plain, method)? } catch { e => fail PptxError.Zip { err: e } }
+}
+
+pub fn opc_remove(mut archive: zip.Archive, path: str) -> bool {
+    match opc_find(archive, path) {
+        .Some(actual) => zip.Archive.remove(mut archive, actual),
+        .None => false
+    }
+}
+
+pub fn opc_entries(archive: zip.Archive) -> Vec<zip.Entry> {
+    let out: Vec<zip.Entry> = Vec.new<zip.Entry>()
+    for e in zip.Archive.entries(archive) {
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Parse the `.rels` part for `source_uri` (`""` = package root). Missing part gives an empty list.
+pub fn opc_load_rels(archive: zip.Archive, source_uri: str) -> Vec<Rel> fails { PptxError } {
+    let out: Vec<Rel> = Vec.new<Rel>()
+    let rp = rels_path_for(source_uri.clone())
+    match opc_get(archive, rp.clone())? {
+        .Some(bytes) => {
+            let doc = XmlDoc.parse_part(bytes.view_of(), rp.clone())?
+            for chr in doc.root.children {
+                match chr {
+                    .Element(c) => {
+                        if c.named("Relationship") {
+                            out.push(Rel {
+                                id: c.get_attr("Id") ?? "",
+                                typ: c.get_attr("Type") ?? "",
+                                target: c.get_attr("Target") ?? "",
+                                target_mode: c.get_attr("TargetMode") ?? ""
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        .None => out
+    }
+}
+
+pub fn opc_save_rels(mut archive: zip.Archive, source_uri: str, rels: [Rel]) -> () fails { PptxError } {
+    let root = XmlElem.new("Relationships")
+    root.set_attr("xmlns", REL_NS)
+    for r in rels {
+        let e = XmlElem.new("Relationship")
+        e.set_attr("Id", r.id.clone())
+        e.set_attr("Type", r.typ.clone())
+        e.set_attr("Target", r.target.clone())
+        if !r.target_mode.is_empty() {
+            e.set_attr("TargetMode", r.target_mode.clone())
+        }
+        root.append_elem(e)
+    }
+    let doc = XmlDoc { root: move root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
+    opc_put(mut archive, rels_path_for(source_uri.clone()), doc.to_bytes().view_of(), .Deflated)?
+}
+
+pub fn rels_add(mut rels: Vec<Rel>, typ: str, target: str) -> str {
+    let n: u64 = 1u64
+    loop {
+        let id = "rId$n"
+        if !rels_has_id(rels.view_of(), id.clone()) {
+            rels.push(Rel { id: id.clone(), typ: typ.clone(), target: target.clone(), target_mode: "" })
+            return id
+        }
+        n += 1u64
+    }
+}
+
+pub fn rels_has_id(rels: [Rel], id: str) -> bool {
+    for r in rels {
+        if r.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rel_find_by_id(rels: [Rel], id: str) -> Option<Rel> {
+    for r in rels {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn rel_find_by_type(rels: [Rel], typ: str) -> Option<Rel> {
+    for r in rels {
+        if r.typ == typ {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn ct_load(archive: zip.Archive) -> XmlDoc fails { PptxError } {
+    match opc_get(archive, "[Content_Types].xml")? {
+        .Some(bytes) => XmlDoc.parse_part(bytes.view_of(), "[Content_Types].xml")?,
+        .None => fail PptxError.MissingPart { uri: "[Content_Types].xml" }
+    }
+}
+
+pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type: str) -> () fails { PptxError } {
+    let doc = ct_load(archive)?
+    let want = "/$part_uri"
+    for chr in doc.root.children {
+        let matched = false
+        match chr {
+            .Element(c) => {
+                if c.named("Override") && (c.get_attr("PartName") ?? "") == want {
+                    matched = true
+                }
+            }
+            _ => {}
+        }
+        if matched {
+            return
+        }
+    }
+    let e = XmlElem.new("Override")
+    e.set_attr("PartName", want)
+    e.set_attr("ContentType", content_type.clone())
+    doc.root.append_elem(e)
+    opc_put(mut archive, "[Content_Types].xml", doc.to_bytes().view_of(), .Deflated)?
+}
+
+pub fn opc_ensure_default(mut archive: zip.Archive, ext: str, content_type: str) -> () fails { PptxError } {
+    let doc = ct_load(archive)?
+    for chr in doc.root.children {
+        let matched = false
+        match chr {
+            .Element(c) => {
+                if c.named("Default") && std.text.eq_ignore_ascii_case(c.get_attr("Extension") ?? "", ext.clone()) {
+                    matched = true
+                }
+            }
+            _ => {}
+        }
+        if matched {
+            return
+        }
+    }
+    let e = XmlElem.new("Default")
+    e.set_attr("Extension", ext.clone())
+    e.set_attr("ContentType", content_type.clone())
+    doc.root.append_elem(e)
+    opc_put(mut archive, "[Content_Types].xml", doc.to_bytes().view_of(), .Deflated)?
+}
+
+pub fn extension_of(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        let ch = path[i - 1..i]
+        if ch == "." {
+            return std.text.ascii_lower_str(path[i..].clone())
+        }
+        if ch == "/" {
+            return ""
+        }
+        i -= 1
+    }
+    ""
+}
