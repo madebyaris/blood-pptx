@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "source": "docs/PLAN-v0.2.md section 0 (v0.1 measured on upstream main @784331f, --release; that code history is not in this repository checkout, which starts at f1d58c4)",
+  "toolchain": "Blood 0.0.28",
+  "workloads": {
+    "10s_info": {
+      "ms": 2.0,
+      "rss_mb": 11.6
+    },
+    "10s_extract_text": {
+      "ms": 1.6,
+      "rss_mb": 11.9
+    },
+    "10s_edit1_save": {
+      "ms": 2.0,
+      "rss_mb": 11.9
+    },
+    "10s_preview1_1280px": {
+      "ms": 25.5,
+      "rss_mb": 11.9
+    },
+    "100s_extract_text": {
+      "ms": 8.7,
+      "rss_mb": 11.9
+    },
+    "100s_edit1_save": {
+      "ms": 4.8,
+      "rss_mb": 11.9
+    },
+    "100s_preview1_1280px": {
+      "ms": 27.4,
+      "rss_mb": 13.1
+    },
+    "1000s_extract_text": {
+      "ms": 131.3,
+      "rss_mb": 21.5
+    },
+    "1000s_edit1_save": {
+      "ms": 61.2,
+      "rss_mb": 22.5
+    },
+    "1000s_preview1_1280px": {
+      "ms": 82.3,
+      "rss_mb": 28.3
+    },
+    "img50x2mb_extract_text": {
+      "ms": 132.3,
+      "rss_mb": 204.0
+    },
+    "img50x2mb_edit1_save": {
+      "ms": 369.6,
+      "rss_mb": 204.3
+    },
+    "img200x2mb_400mb": {
+      "status": "FAIL (zip caps 256MiB/128MiB)"
+    }
+  }
+}
