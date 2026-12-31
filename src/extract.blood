@@ -8,81 +8,220 @@ pub struct SlideText {
     pub notes: Option<str> = .None
 }
 
-priv fn placeholder_text_in(e: XmlElem, types: [str]) -> Option<str> {
-    if e.named("sp") {
-        match e.find("nvSpPr") {
-            .Some(nv) => match nv.find("nvPr") {
-                .Some(nvpr) => match nvpr.find("ph") {
-                    .Some(ph) => {
-                        let typ = ph.get_attr("type") ?? "body"
-                        if slice_contains(types, typ.clone()) {
-                            match e.find("txBody") {
-                                .Some(tx) => {
-                                    let t = parse_txbody(tx.clone()).text()
-                                    if !t.is_empty() {
-                                        return .Some(t)
-                                    }
+priv struct SaxFrame {
+    local: str
+    is_shape: bool
+}
+
+priv struct ShapeAcc {
+    paras: Vec<str>
+    rows: Vec<str>
+    cells: Vec<str>
+    cell_paras: Vec<str>
+    ph_type: str
+    is_table: bool
+}
+
+priv fn sax_pop(mut stack: Vec<SaxFrame>) -> bool {
+    if stack.is_empty() {
+        return false
+    }
+    let _f: SaxFrame = try { stack.pop()? } catch { _ => return false }
+    true
+}
+
+priv fn sax_token_text(t: xml.Token, buf: [u8]) -> str fails { PptxError } {
+    match try { std.text.from_utf8(t.local(buf).to_vec())? } catch { _ => fail PptxError.InvalidPart { uri: "slide", reason: "bad xml name" } } {
+        v => v,
+    }
+}
+
+priv fn slide_xml_bytes(prs: Presentation, index: u64) -> Vec<u8> fails { PptxError } {
+    match prs.slides[index].doc.clone() {
+        .Some(doc) => doc.to_bytes(),
+        .None => {
+            let uri = prs.slides[index].uri.clone()
+            match opc_get(prs.archive, uri.clone())? {
+                .Some(bytes) => bytes,
+                .None => fail PptxError.MissingPart { uri: uri },
+            }
+        }
+    }
+}
+
+/// SAX text extraction for one slide part: (title, blocks) with the same
+/// semantics as the former DOM walker (placeholder title = first title/
+/// ctrTitle shape's paragraphs joined by "\n"; one block per text shape;
+/// table rows as "cell | cell" lines). Zero DOM allocations.
+priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    let stack: Vec<SaxFrame> = Vec.new<SaxFrame>()
+    let blocks: Vec<str> = Vec.new<str>()
+    let title: Option<str> = .None
+    let acc: Option<ShapeAcc> = .None
+    let para: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let step: xml.Step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: "slide", err: e } }
+        match step {
+            .Eof => break
+            .NeedMore => break
+            .Token { token: t } => {
+                let buf: [u8] = scanner.buffer()
+                match t.kind {
+                    .StartTag => {
+                        let name: str = sax_token_text(t, buf)?
+                        let is_shape: bool = name == "sp" || name == "graphicFrame"
+                        if is_shape && acc is .None {
+                            acc = .Some(ShapeAcc { paras: Vec.new<str>(), rows: Vec.new<str>(), cells: Vec.new<str>(), cell_paras: Vec.new<str>(), ph_type: "", is_table: false })
+                        }
+                        if name == "ph" {
+                            let pt: str = match t.attr(buf, "type") {
+                                .Some(at) => at.value(buf),
+                                .None => "body",
+                            }
+                            if acc is .Some(_) {
+                                let cur = match acc.clone() {
+                                    .Some(c) => c,
+                                    .None => fail PptxError.InvalidArgument { message: "sax shape" },
                                 }
-                                .None => {}
+                                let next: ShapeAcc = cur.clone()
+                                next.ph_type = pt.clone()
+                                acc = .Some(next)
+                            }
+                        }
+                        if name == "tbl" && acc is .Some(_) {
+                            let cur2 = match acc.clone() {
+                                .Some(c) => c,
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
+                            }
+                            let next2: ShapeAcc = cur2.clone()
+                            next2.is_table = true
+                            acc = .Some(next2)
+                        }
+                        stack.push(SaxFrame { local: name.clone(), is_shape: is_shape })
+                    }
+                    .EmptyTag => {
+                        let name: str = sax_token_text(t, buf)?
+                        if name == "ph" && acc is .Some(_) {
+                            let pt2: str = match t.attr(buf, "type") {
+                                .Some(at) => at.value(buf),
+                                .None => "body",
+                            }
+                            let cur3 = match acc.clone() {
+                                .Some(c) => c,
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
+                            }
+                            let next3: ShapeAcc = cur3.clone()
+                            next3.ph_type = pt2.clone()
+                            acc = .Some(next3)
+                        } else if name == "br" {
+                            para.push_str("\n")
+                        }
+                    }
+                    .Text => {
+                        let in_t: bool = !stack.is_empty() && stack[stack.len() - 1u64].local == "t"
+                        if in_t && acc is .Some(_) {
+                            xml.decode_into(t.content(buf), mut para)
+                        }
+                    }
+                    .EndTag => {
+                        let name: str = sax_token_text(t, buf)?
+                        if acc is .Some(_) {
+                            let cur4 = match acc.clone() {
+                                .Some(c) => c,
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
+                            }
+                            let next4: ShapeAcc = cur4.clone()
+                            if name == "p" {
+                                let text: str = match try { para.to_str()? } catch { _ => "" } {
+                                    v => v.clone(),
+                                }
+                                para.clear()
+                                if next4.is_table {
+                                    next4.cell_paras.push(text.clone())
+                                } else {
+                                    next4.paras.push(text.clone())
+                                }
+                            } else if name == "tc" {
+                                let cell_text: str = ""
+                                let first_cell: bool = true
+                                for cp in next4.cell_paras.view_of() {
+                                    if !first_cell {
+                                        cell_text.push("\n")
+                                    }
+                                    first_cell = false
+                                    cell_text.push(cp.clone())
+                                }
+                                next4.cell_paras = Vec.new<str>()
+                                next4.cells.push(cell_text.clone())
+                            } else if name == "tr" {
+                                let line: str = ""
+                                let first_row: bool = true
+                                for cell in next4.cells.view_of() {
+                                    if !first_row {
+                                        line.push(" | ")
+                                    }
+                                    first_row = false
+                                    line.push(cell.clone())
+                                }
+                                next4.cells = Vec.new<str>()
+                                if line != "" {
+                                    next4.rows.push(line.clone())
+                                }
+                            }
+                            acc = .Some(next4)
+                        }
+                        // Pop stack to matching frame; shape flush when the
+                        // shape frame itself closes.
+                        let closing_shape: bool = false
+                        let i: u64 = stack.len()
+                        while i > 0u64 {
+                            i -= 1u64
+                            let is_match: bool = stack[i].local == name
+                            let was_shape: bool = stack[i].is_shape
+                            sax_pop(mut stack)
+                            if is_match {
+                                closing_shape = was_shape
+                                break
+                            }
+                        }
+                        if closing_shape && acc is .Some(_) {
+                            let fin = match acc.clone() {
+                                .Some(c) => c,
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
+                            }
+                            acc = .None
+                            if fin.is_table {
+                                for row in fin.rows.view_of() {
+                                    blocks.push(row.clone())
+                                }
+                            } else {
+                                let joined: str = ""
+                                let first_p: bool = true
+                                for para_text in fin.paras.view_of() {
+                                    if !first_p {
+                                        joined.push("\n")
+                                    }
+                                    first_p = false
+                                    joined.push(para_text.clone())
+                                }
+                                if (fin.ph_type == "title" || fin.ph_type == "ctrTitle") && title is .None && joined != "" {
+                                    title = .Some(joined.clone())
+                                }
+                                if joined != "" {
+                                    blocks.push(joined.clone())
+                                }
                             }
                         }
                     }
-                    .None => {}
-                }
-                .None => {}
-            }
-            .None => {}
-        }
-    }
-    for chr in e.children {
-        match chr {
-            .Element(c) => match placeholder_text_in(c.clone(), types) {
-                .Some(found) => return .Some(found),
-                .None => {}
-            }
-            _ => {}
-        }
-    }
-    .None
-}
-
-priv fn shape_blocks(s: Shape, mut out: Vec<str>) {
-    match s {
-        .AutoShape { text, .. } => {
-            let t = text.text()
-            if !t.is_empty() {
-                out.push(t)
-            }
-        }
-        .TextBox { text, .. } => {
-            let t = text.text()
-            if !t.is_empty() {
-                out.push(t)
-            }
-        }
-        .Table { table, .. } => {
-            for row in table.rows {
-                let line: str = ""
-                let first = true
-                for cell in row.cells {
-                    if !first {
-                        line.push(" | ")
-                    }
-                    first = false
-                    line.push(cell.text.text())
-                }
-                if !line.is_empty() {
-                    out.push(line)
+                    _ => {}
                 }
             }
         }
-        .Group { children, .. } => {
-            for c in children.clone() {
-                shape_blocks(c.clone(), mut out)
-            }
-        }
-        _ => {}
     }
+    (title, blocks)
 }
 
 pub fn Presentation.extract_text(prs: Presentation, include_notes: bool) -> Vec<SlideText> fails { PptxError } {
@@ -90,15 +229,12 @@ pub fn Presentation.extract_text(prs: Presentation, include_notes: bool) -> Vec<
     let i: u64 = 0u64
     while i < prs.slides.len() {
         let slide = Slide { index: i }
-        let doc = slide_doc(prs, i)?
-        let title = placeholder_text_in(doc.root.clone(), ["title", "ctrTitle"])
-        let blocks: Vec<str> = Vec.new<str>()
-        for sh in slide.shapes(prs)? {
-            shape_blocks(sh.clone(), mut blocks)
-        }
-        let notes: Option<str> = .None
-        if include_notes {
-            notes = slide.notes_text(prs)?
+        let bytes = slide_xml_bytes(prs, i)?
+        let (title, blocks) = sax_extract_slide(bytes.view_of())?
+        let notes: Option<str> = if include_notes {
+            slide.notes_text(prs)?
+        } else {
+            .None
         }
         out.push(SlideText { slide_index: i, title, blocks, notes })
         i += 1u64
@@ -201,11 +337,11 @@ pub fn Presentation.replace_text_in(mut prs: Presentation, find: str, replace: s
         }
         if in_scope {
             let before = count
-            let doc = prs.slides[i].doc.clone()
+            let doc = slide_doc(prs, i)?
             let new_root = replace_in_elem(doc.root.clone(), find.clone(), replace.clone(), mut count)
             if count > before {
                 let new_doc = XmlDoc { root: new_root.clone(), has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
-                prs.slides[i].doc = new_doc
+                prs.slides[i].doc = .Some(new_doc)
                 prs.slides[i].dirty = true
             }
         }

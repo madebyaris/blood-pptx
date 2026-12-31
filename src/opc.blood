@@ -105,14 +105,45 @@ pub fn relative_target(source_uri: str, target_uri: str) -> str {
 
 /// Case-insensitive exact entry lookup (OPC part URIs are case-insensitive).
 pub fn opc_find(archive: zip.Archive, path: str) -> Option<str> {
-    let want = std.text.ascii_lower_str(path)
-    let want_trim = if want.starts_with("/") { want[1..].clone() } else { want }
+    // Fast paths: exact and leading-slash-trimmed hits via the archive's own
+    // index lookup (no per-entry clone/lowercase). Falls back to the linear
+    // case-insensitive scan for non-canonical casing.
+    match zip.Archive.find(archive, path.clone()) {
+        .Some(idx) => {
+            let entries = zip.Archive.entries(archive)
+            return .Some(entries[idx].path.clone())
+        }
+        .None => {}
+    }
+    let trimmed: str = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    if trimmed != path {
+        match zip.Archive.find(archive, trimmed.clone()) {
+            .Some(idx) => {
+                let entries = zip.Archive.entries(archive)
+                return .Some(entries[idx].path.clone())
+            }
+            .None => {}
+        }
+    }
+    let want_trim = std.text.ascii_lower_str(trimmed)
     for e in zip.Archive.entries(archive) {
         if std.text.ascii_lower_str(e.path.clone()) == want_trim {
             return .Some(e.path.clone())
         }
     }
     .None
+}
+
+/// Raised zip limits for whole-archive handling (400 MB+ decks). The default
+/// caps (256 MiB archive / 128 MiB inflated) reject them outright.
+pub fn zip_options_big() -> zip.Options {
+    let o = zip.Options.default()
+    o.max_entries = 262144u64
+    o.max_archive_bytes = 4294967296u64
+    o.max_entry_bytes = 1073741824u64
+    o.max_inflated_bytes = 4294967296u64
+    o.max_inflate_bytes = 1073741824u64
+    o
 }
 
 pub fn opc_has(archive: zip.Archive, path: str) -> bool {
@@ -122,7 +153,7 @@ pub fn opc_has(archive: zip.Archive, path: str) -> bool {
 pub fn opc_get(archive: zip.Archive, path: str) -> Option<Vec<u8>> fails { PptxError } {
     match opc_find(archive, path) {
         .Some(actual) => {
-            let bytes = try { zip.Archive.bytes(archive, actual.clone(), zip.Options.default())? } catch { e => fail PptxError.Zip { err: e } }
+            let bytes = try { zip.Archive.bytes(archive, actual.clone(), zip_options_big())? } catch { e => fail PptxError.Zip { err: e } }
             .Some(bytes)
         }
         .None => .None
@@ -239,7 +270,39 @@ priv fn ct_load(archive: zip.Archive) -> XmlDoc fails { PptxError } {
     }
 }
 
+/// Parse [Content_Types].xml once into (overrides by PartName, defaults by
+/// Extension) lookup sets for cached ensure operations.
+pub fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails { PptxError } {
+    let ov: Map<str, bool> = Map.new<str, bool>()
+    let de: Map<str, bool> = Map.new<str, bool>()
+    let doc = ct_load(archive)?
+    for chr in doc.root.children {
+        match chr {
+            .Element(c) => {
+                if c.named("Override") {
+                    ov.insert(c.get_attr("PartName") ?? "", true)
+                } else if c.named("Default") {
+                    de.insert(std.text.ascii_lower_str(c.get_attr("Extension") ?? ""), true)
+                }
+            }
+            _ => {}
+        }
+    }
+    (ov, de)
+}
+
 pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type: str) -> () fails { PptxError } {
+    // Fast path: if the override is already present (the common case when
+    // adding many slides), skip the parse/serialize/re-deflate cycle.
+    match opc_get(archive, "[Content_Types].xml")? {
+        .Some(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            if text.contains("PartName=\"/${part_uri}\"") {
+                return
+            }
+        }
+        .None => {}
+    }
     let doc = ct_load(archive)?
     let want = "/$part_uri"
     for chr in doc.root.children {
@@ -264,6 +327,15 @@ pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type
 }
 
 pub fn opc_ensure_default(mut archive: zip.Archive, ext: str, content_type: str) -> () fails { PptxError } {
+    match opc_get(archive, "[Content_Types].xml")? {
+        .Some(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            if text.contains("Extension=\"${ext}\"") {
+                return
+            }
+        }
+        .None => {}
+    }
     let doc = ct_load(archive)?
     for chr in doc.root.children {
         let matched = false

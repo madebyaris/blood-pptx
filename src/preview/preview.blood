@@ -69,15 +69,18 @@ priv fn picture_svg_image(mut out: std.bytes.Bytes, rect: PxRect, mime: str, byt
     out.push_str("<image x=\"${blood_pptx.fmt_f64(rect.x)}\" y=\"${blood_pptx.fmt_f64(rect.y)}\" width=\"${blood_pptx.fmt_f64(rect.w)}\" height=\"${blood_pptx.fmt_f64(rect.h)}\" preserveAspectRatio=\"none\" href=\"data:$mime;base64,$b64\"/>")
 }
 
-priv fn picture_rgba(prs: blood_pptx.Presentation, flat: FlatShape, ctx: LayoutCtx) -> Option<image.Image> fails { blood_pptx.PptxError } {
+priv fn picture_rgba(prs: blood_pptx.Presentation, flat: FlatShape, ctx: LayoutCtx, media: Map<str, Vec<u8>>) -> Option<image.Image> fails { blood_pptx.PptxError } {
     match flat.shape.clone() {
         .Picture { media_uri, crop, rect, .. } => {
             if media_uri.is_empty() {
                 return .None
             }
-            let bytes = match opc_get_pub(prs, media_uri.clone())? {
-                .Some(b) => b,
-                .None => return .None
+            let bytes = match media.lookup(media_uri.clone()) {
+                .Some(b) => b.clone(),
+                .None => match opc_get_pub(prs, media_uri.clone())? {
+                    .Some(b) => b,
+                    .None => return .None
+                },
             }
             let decoded = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { e => fail blood_pptx.PptxError.Image { err: e } }
             let cropped = match crop {
@@ -143,6 +146,49 @@ pub fn render_slide_svg(prs: blood_pptx.Presentation, slide_index: u64, opts: Pr
 }
 
 pub fn render_slide_rgba(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> image.Image fails { blood_pptx.PptxError } {
+    let empty: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    render_slide_rgba_map(prs, slide_index, opts.clone(), empty)?
+}
+
+/// Render with media bytes preloaded by the caller (streaming decks: only
+/// this slide's pictures are read from disk, never the whole archive).
+pub fn render_slide_rgba_fs(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> image.Image needs { std.sys.Fs } fails { blood_pptx.PptxError } {
+    let media = preload_slide_media(prs, slide_index)?
+    render_slide_rgba_map(prs, slide_index, opts.clone(), media)?
+}
+
+pub fn render_slide_png_fs(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> Vec<u8> needs { std.sys.Fs } fails { blood_pptx.PptxError } {
+    let img = render_slide_rgba_fs(prs, slide_index, opts.clone())?
+    try { image.png_encode(img)? } catch { e => fail blood_pptx.PptxError.Image { err: e } }
+}
+
+priv fn preload_slide_media(prs: blood_pptx.Presentation, slide_index: u64) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { blood_pptx.PptxError } {
+    let map: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    for flat in flat_shapes(prs, slide_index)? {
+        match flat.shape.clone() {
+            .Picture { media_uri, .. } => {
+                if media_uri != "" && map.lookup(media_uri.clone()) is .None {
+                    match opc_get_pub(prs, media_uri.clone())? {
+                        .Some(b) => map.insert(media_uri.clone(), b),
+                        .None => {
+                            match prs.stream_media.lookup(media_uri.clone()) {
+                                .Some(meta) => {
+                                    let bytes: Vec<u8> = try { blood_pptx.zip_read_entry_from_file(prs.stream_path.clone(), meta.clone())? } catch { _ => fail blood_pptx.PptxError.InvalidPart { uri: media_uri.clone(), reason: "streaming media read failed" } }
+                                    map.insert(media_uri.clone(), bytes)
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+priv fn render_slide_rgba_map(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions, media: Map<str, Vec<u8>>) -> image.Image fails { blood_pptx.PptxError } {
     let rc = make_dims(prs, slide_index, opts.clone())?
     let bg = slide_bg(prs, slide_index, opts.clone())?
     let reg_bytes = carlito_regular()
@@ -167,7 +213,7 @@ pub fn render_slide_rgba(prs: blood_pptx.Presentation, slide_index: u64, opts: P
                     header_len = batch.len()
                 }
                 if !media_uri.is_empty() {
-                    match picture_rgba(prs, flat.clone(), rc.ctx)? {
+                    match picture_rgba(prs, flat.clone(), rc.ctx, media.clone())? {
                         .Some(img) => {
                             let dx = (emu_f(rect.left) * rc.ctx.sx).to_i64()
                             let dy = (emu_f(rect.top) * rc.ctx.sy).to_i64()

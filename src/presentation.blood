@@ -2,7 +2,9 @@ namespace blood_pptx
 
 priv struct SlideState {
     uri: str
-    doc: XmlDoc
+    // None until the slide XML is first accessed (lazy parse); dirty slides
+    // always hold Some (see commit_slide in slide.blood).
+    doc: Option<XmlDoc>
     dirty: bool
 }
 
@@ -19,6 +21,26 @@ pub struct Presentation {
     priv slides: Vec<SlideState>
     priv slide_w: Emu
     priv slide_h: Emu
+    priv next_slide_num: u64
+    priv next_media_num: u64
+    priv next_chart_num: u64
+    priv next_notes_num: u64
+    priv layouts_cache: Vec<SlideLayout>
+    priv layouts_ready: bool
+    priv media_dedup: Map<u64, str>
+    priv pres_rels_cache: Vec<Rel>
+    priv pres_rels_ready: bool
+    priv pres_rels_dirty: bool
+    priv tpl_slide_cache: Option<XmlDoc>
+    priv ct_overrides: Map<str, bool>
+    priv ct_defaults: Map<str, bool>
+    priv ct_ready: bool
+    priv ct_doc_cache: Option<XmlDoc>
+    priv ct_dirty: bool
+    priv stream_path: str
+    priv stream_media: Map<str, ZipEntryMeta>
+    priv file_parts: Vec<OutPart>
+    priv next_sld_id: u64
 }
 
 pub struct SlideMaster {
@@ -43,6 +65,41 @@ pub struct SlideLayout {
 
 priv fn put_str(mut archive: zip.Archive, path: str, text: str) -> () fails { PptxError } {
     opc_put(mut archive, path.clone(), std.bytes.of_str(text.clone()).view_of(), zip.Method.Deflated)?
+}
+
+priv fn compute_part_counters(archive: zip.Archive) -> (u64, u64, u64, u64) {
+    let slide_n: u64 = 0u64
+    let media_n: u64 = 0u64
+    let chart_n: u64 = 0u64
+    let notes_n: u64 = 0u64
+    for e in zip.Archive.entries(archive) {
+        let path = e.path.clone()
+        if path.starts_with("ppt/slides/slide") {
+            let n = digits_of(part_file(path.clone()))
+            if n > slide_n { slide_n = n }
+        } else if path.starts_with("ppt/media/image") {
+            let n = digits_of(part_file(path.clone()))
+            if n > media_n { media_n = n }
+        } else if path.starts_with("ppt/charts/chart") {
+            let n = digits_of(part_file(path.clone()))
+            if n > chart_n { chart_n = n }
+        } else if path.starts_with("ppt/notesSlides/notesSlide") {
+            let n = digits_of(part_file(path.clone()))
+            if n > notes_n { notes_n = n }
+        }
+    }
+    (slide_n + 1u64, media_n + 1u64, chart_n + 1u64, notes_n + 1u64)
+}
+
+priv fn build_media_dedup(archive: zip.Archive) -> Map<u64, str> {
+    let map: Map<u64, str> = Map.new<u64, str>()
+    for e in zip.Archive.entries(archive) {
+        if e.path.starts_with("ppt/media/") {
+            let key: u64 = (e.crc32.to_u64() << 32u64) | (e.uncompressed_size & 0xFFFFFFFFu64)
+            map.insert(key, e.path.clone())
+        }
+    }
+    map
 }
 
 pub fn Presentation.new() -> Presentation {
@@ -74,7 +131,27 @@ pub fn Presentation.new() -> Presentation {
         core_dirty: false,
         slides: Vec.new<SlideState>(),
         slide_w: SLIDE_W_16_9,
-        slide_h: SLIDE_H_16_9
+        slide_h: SLIDE_H_16_9,
+        next_slide_num: 1u64,
+        next_media_num: 1u64,
+        next_chart_num: 1u64,
+        next_notes_num: 1u64,
+        layouts_cache: Vec.new<SlideLayout>(),
+        layouts_ready: false,
+        media_dedup: Map.new<u64, str>(),
+        pres_rels_cache: Vec.new<Rel>(),
+        pres_rels_ready: false,
+        pres_rels_dirty: false,
+        tpl_slide_cache: .None,
+        ct_overrides: Map.new<str, bool>(),
+        ct_defaults: Map.new<str, bool>(),
+        ct_ready: false,
+        stream_path: "",
+        stream_media: Map.new<str, ZipEntryMeta>(),
+        file_parts: Vec.new<OutPart>(),
+        ct_doc_cache: .None,
+        ct_dirty: false,
+        next_sld_id: 1u64
     }
 }
 
@@ -85,7 +162,12 @@ pub fn Presentation.new_with_size(w: Emu, h: Emu) -> Presentation {
 }
 
 pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } {
-    let arch = try { zip.Archive.from_bytes(bytes)? } catch { e => fail PptxError.Zip { err: e } }
+    let arch = try { zip.Archive.from_bytes_with(bytes, zip_options_big())? } catch { e => fail PptxError.Zip { err: e } }
+    let empty_media: Map<str, ZipEntryMeta> = Map.new<str, ZipEntryMeta>()
+    prs_assemble(move arch, "", empty_media)?
+}
+
+pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<str, ZipEntryMeta>) -> Presentation fails { PptxError } {
     let root_rels = opc_load_rels(arch, "")?
     let pres_uri: str = "ppt/presentation.xml"
     match rel_find_by_type(root_rels.view_of(), REL_OFFICE_DOCUMENT) {
@@ -107,6 +189,11 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
         .None => {}
     }
     let pres_rels = opc_load_rels(arch, pres_uri.clone())?
+    let present: Map<str, bool> = Map.new<str, bool>()
+    for e in zip.Archive.entries(arch) {
+        let key: str = if e.path.starts_with("/") { std.text.ascii_lower_str(e.path[1..].clone()) } else { std.text.ascii_lower_str(e.path.clone()) }
+        present.insert(key, true)
+    }
     let slides: Vec<SlideState> = Vec.new<SlideState>()
     match pres_doc.root.find("sldIdLst") {
         .Some(lst) => {
@@ -118,12 +205,10 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
                             match rel_find_by_id(pres_rels.view_of(), rid.clone()) {
                                 .Some(r) => {
                                     let uri = resolve_target(pres_uri.clone(), r.target.clone())
-                                    match opc_get(arch, uri.clone())? {
-                                        .Some(sb) => {
-                                            let doc = XmlDoc.parse_part(sb.view_of(), uri.clone())?
-                                            slides.push(SlideState { uri: uri.clone(), doc, dirty: false })
-                                        }
-                                        .None => fail PptxError.MissingPart { uri: uri.clone() }
+                                    if present.lookup(std.text.ascii_lower_str(uri.clone())) is .Some(_) {
+                                        slides.push(SlideState { uri: uri.clone(), doc: .None, dirty: false })
+                                    } else {
+                                        fail PptxError.MissingPart { uri: uri.clone() }
                                     }
                                 }
                                 .None => fail PptxError.InvalidRelationship { source: pres_uri.clone(), rid: rid.clone() }
@@ -143,6 +228,35 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
         }
         .None => {}
     }
+    let (c_slide, c_media0, c_chart, c_notes) = compute_part_counters(arch)
+    let max_sld_id: u64 = 0u64
+    match pres_doc.root.find("sldIdLst") {
+        .Some(lst) => {
+            for chr in lst.children {
+                match chr {
+                    .Element(c) => {
+                        if c.named("sldId") {
+                            let v = parse_u64_or(c.get_attr("id") ?? "", 0u64)
+                            if v > max_sld_id { max_sld_id = v }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let dedup = build_media_dedup(arch)
+    let c_media: u64 = c_media0
+    for k in stream_media.keys_view() {
+        let m = stream_media.lookup(k.clone()) ?? ZipEntryMeta { path: k.clone(), method: 0u32, crc: 0u32, comp_size: 0u64, raw_size: 0u64, local_off: 0u64, data_off: 0u64 }
+        let key: u64 = ((m.crc.to_u64() << 32u64) | (m.raw_size & 0xFFFFFFFFu64))
+        dedup.insert(key, m.path.clone())
+        let n = digits_of(part_file(m.path.clone()))
+        if n + 1u64 > c_media {
+            c_media = n + 1u64
+        }
+    }
     Presentation {
         archive: arch,
         pres_doc,
@@ -152,7 +266,27 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
         core_dirty: false,
         slides,
         slide_w,
-        slide_h
+        slide_h,
+        next_slide_num: c_slide,
+        next_media_num: c_media,
+        next_chart_num: c_chart,
+        next_notes_num: c_notes,
+        layouts_cache: Vec.new<SlideLayout>(),
+        layouts_ready: false,
+        media_dedup: dedup,
+        pres_rels_cache: pres_rels.clone(),
+        pres_rels_ready: true,
+        pres_rels_dirty: false,
+        tpl_slide_cache: .None,
+        ct_overrides: Map.new<str, bool>(),
+        ct_defaults: Map.new<str, bool>(),
+        ct_ready: false,
+        ct_doc_cache: .None,
+        ct_dirty: false,
+        stream_path: stream_path.clone(),
+        stream_media: stream_media.clone(),
+        file_parts: Vec.new<OutPart>(),
+        next_sld_id: max_sld_id + 1u64
     }
 }
 
@@ -162,6 +296,21 @@ pub fn Presentation.open(path: str) -> Presentation needs { std.sys.Fs } fails {
 }
 
 priv fn flush(mut prs: Presentation) -> () fails { PptxError } {
+    if prs.pres_rels_dirty {
+        let rels = prs.pres_rels_cache.clone()
+        opc_save_rels(mut prs.archive, prs.pres_uri.clone(), rels.view_of())?
+        prs.pres_rels_dirty = false
+    }
+    if prs.ct_dirty {
+        match prs.ct_doc_cache.clone() {
+            .Some(doc) => {
+                let bytes = doc.to_bytes()
+                opc_put(mut prs.archive, "[Content_Types].xml", bytes.view_of(), zip.Method.Deflated)?
+            }
+            .None => {}
+        }
+        prs.ct_dirty = false
+    }
     if prs.pres_dirty {
         let bytes = prs.pres_doc.to_bytes()
         opc_put(mut prs.archive, prs.pres_uri.clone(), bytes.view_of(), zip.Method.Deflated)?
@@ -170,10 +319,14 @@ priv fn flush(mut prs: Presentation) -> () fails { PptxError } {
     let i: u64 = 0u64
     while i < prs.slides.len() {
         if prs.slides[i].dirty {
-            let doc = prs.slides[i].doc.clone()
-            let uri = prs.slides[i].uri.clone()
-            let bytes = doc.to_bytes()
-            opc_put(mut prs.archive, uri, bytes.view_of(), zip.Method.Deflated)?
+            match prs.slides[i].doc.clone() {
+                .Some(doc) => {
+                    let uri = prs.slides[i].uri.clone()
+                    let bytes = doc.to_bytes()
+                    opc_put(mut prs.archive, uri, bytes.view_of(), zip.Method.Deflated)?
+                }
+                .None => {}
+            }
             prs.slides[i].dirty = false
         }
         i += 1u64
@@ -196,15 +349,22 @@ priv fn ensure_core_part(mut prs: Presentation) -> () fails { PptxError } {
             opc_save_rels(mut prs.archive, "", rels.view_of())?
         }
     }
-    opc_ensure_override(mut prs.archive, "docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml")?
+    prs.prs_ensure_override("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml")?
 }
 
 pub fn Presentation.to_bytes(mut prs: Presentation) -> Vec<u8> fails { PptxError } {
+    if !prs.file_parts.is_empty() {
+        fail PptxError.InvalidArgument { message: "deck has file-backed media parts; use save/save_streaming" }
+    }
     flush(mut prs)?
     zip.Archive.to_bytes(prs.archive)
 }
 
 pub fn Presentation.save(mut prs: Presentation, path: str) -> () needs { std.sys.Fs } fails { PptxError } {
+    if prs.stream_path != "" || !prs.file_parts.is_empty() {
+        prs.save_streaming(path.clone())?
+        return
+    }
     let bytes = prs.to_bytes()?
     try { std.sys.Fs.write(path.clone(), bytes)? } catch { e => fail PptxError.Io { err: e } }
 }
@@ -305,51 +465,169 @@ priv fn rebuild_without_child_at(e: XmlElem, pos: u64) -> XmlElem {
     out
 }
 
+pub fn Presentation.prs_ensure_ct(mut prs: Presentation) -> () fails { PptxError } {
+    if !prs.ct_ready {
+        let (ov, de) = ct_sets(prs.archive)?
+        prs.ct_overrides = ov
+        prs.ct_defaults = de
+        prs.ct_ready = true
+    }
+}
+
+priv fn Presentation.prs_ct_doc(mut prs: Presentation) -> XmlDoc fails { PptxError } {
+    // Take the cached [Content_Types] doc out (loading once), returning it
+    // by value; caller stores it back via prs_store_ct_doc.
+    match prs.ct_doc_cache.clone() {
+        .Some(doc) => doc,
+        .None => ct_load(prs.archive)?,
+    }
+}
+
+priv fn Presentation.prs_store_ct_doc(mut prs: Presentation, move doc: XmlDoc, dirty: bool) {
+    prs.ct_doc_cache = .Some(doc)
+    if dirty {
+        prs.ct_dirty = true
+    }
+}
+
+pub fn Presentation.prs_ensure_override(mut prs: Presentation, uri: str, content_type: str) -> () fails { PptxError } {
+    prs.prs_ensure_ct()?
+    let want: str = "/$uri"
+    match prs.ct_overrides.lookup(want.clone()) {
+        .Some(_) => return
+        .None => {}
+    }
+    prs.ct_overrides.insert(want.clone(), true)
+    // Append to the cached ct doc in memory; serialized once at flush
+    // (previously: parse + append + serialize + deflate per new part).
+    let doc = prs.prs_ct_doc()?
+    let e = XmlElem.new("Override")
+    e.set_attr("PartName", want.clone())
+    e.set_attr("ContentType", content_type.clone())
+    let new_root = doc.root.clone()
+    new_root.append_elem(e)
+    let new_doc = XmlDoc { root: new_root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+    prs.prs_store_ct_doc(new_doc, true)
+}
+
+pub fn Presentation.prs_ensure_default(mut prs: Presentation, ext: str, mime: str) -> () fails { PptxError } {
+    prs.prs_ensure_ct()?
+    let key: str = std.text.ascii_lower_str(ext.clone())
+    match prs.ct_defaults.lookup(key.clone()) {
+        .Some(_) => return
+        .None => {}
+    }
+    prs.ct_defaults.insert(key.clone(), true)
+    let doc = prs.prs_ct_doc()?
+    let e = XmlElem.new("Default")
+    e.set_attr("Extension", ext.clone())
+    e.set_attr("ContentType", mime.clone())
+    let new_root = doc.root.clone()
+    new_root.append_elem(e)
+    let new_doc = XmlDoc { root: new_root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+    prs.prs_store_ct_doc(new_doc, true)
+}
+
+pub fn Presentation.pres_rels_load(mut prs: Presentation) -> Vec<Rel> fails { PptxError } {
+    if prs.pres_rels_ready {
+        return prs.pres_rels_cache.clone()
+    }
+    let rels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
+    prs.pres_rels_cache = rels.clone()
+    prs.pres_rels_ready = true
+    rels
+}
+
+pub fn Presentation.pres_rels_add(mut prs: Presentation, typ: str, target: str) -> str fails { PptxError } {
+    if !prs.pres_rels_ready {
+        let loaded = opc_load_rels(prs.archive, prs.pres_uri.clone())?
+        prs.pres_rels_cache = loaded.clone()
+        prs.pres_rels_ready = true
+    }
+    let rels: Vec<Rel> = std.mem.replace(mut prs.pres_rels_cache, Vec.new<Rel>())
+    let id: str = rels_add(mut rels, typ.clone(), target.clone())
+    prs.pres_rels_cache = rels
+    prs.pres_rels_dirty = true
+    id.clone()
+}
+
+pub fn Presentation.pres_rels_retain(mut prs: Presentation, drop_id: str) -> () fails { PptxError } {
+    if !prs.pres_rels_ready {
+        let loaded = opc_load_rels(prs.archive, prs.pres_uri.clone())?
+        prs.pres_rels_cache = loaded.clone()
+        prs.pres_rels_ready = true
+    }
+    let cur: Vec<Rel> = std.mem.replace(mut prs.pres_rels_cache, Vec.new<Rel>())
+    let kept: Vec<Rel> = Vec.new<Rel>()
+    for r in move cur {
+        if r.id != drop_id.clone() {
+            kept.push(r)
+        }
+    }
+    prs.pres_rels_cache = kept
+    prs.pres_rels_dirty = true
+}
+
+pub fn Presentation.pres_rels_save(mut prs: Presentation, rels: Vec<Rel>) -> () fails { PptxError } {
+    // Deferred: the .rels part is serialized once at flush, not per mutation
+    // (add_slide in a loop would otherwise re-serialize O(S) rels S times).
+    prs.pres_rels_cache = rels.clone()
+    prs.pres_rels_ready = true
+    prs.pres_rels_dirty = true
+}
+
+
 pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 fails { PptxError } {
+    prs.ensure_layouts()
     let layouts = prs.slide_layouts()
     if layout_index >= layouts.len() {
         fail PptxError.IndexOutOfRange { kind: "slide layout", index: layout_index, len: layouts.len() }
     }
     let layout_uri = layouts[layout_index].part_uri.clone()
-    let n = max_part_number(prs.archive, "ppt/slides/slide", ".xml") + 1u64
+    let n = prs.next_slide_num
+    prs.next_slide_num += 1u64
     let uri = "ppt/slides/slide$n.xml"
-    let doc = XmlDoc.parse_part(std.bytes.of_str(tpl_slide_xml()).view_of(), uri.clone())?
+    let doc = match prs.tpl_slide_cache.clone() {
+        .Some(cached) => cached,
+        .None => {
+            let parsed = XmlDoc.parse_part(std.bytes.of_str(tpl_slide_xml()).view_of(), uri.clone())?
+            prs.tpl_slide_cache = .Some(parsed.clone())
+            parsed
+        }
+    }
     opc_put(mut prs.archive, uri.clone(), doc.to_bytes().view_of(), zip.Method.Deflated)?
-    opc_ensure_override(mut prs.archive, uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")?
+    prs.prs_ensure_override(uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")?
     let srels = opc_load_rels(prs.archive, uri.clone())?
     let lrid = rels_add(mut srels, REL_SLIDE_LAYOUT, relative_target(uri.clone(), layout_uri))
     let _ = lrid
     opc_save_rels(mut prs.archive, uri.clone(), srels.view_of())?
-    let prels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
-    let rid = rels_add(mut prels, REL_SLIDE, relative_target(prs.pres_uri.clone(), uri.clone()))
-    opc_save_rels(mut prs.archive, prs.pres_uri.clone(), prels.view_of())?
-    let max_id: i64 = 0i64
-    match prs.pres_doc.root.find("sldIdLst") {
-        .Some(lst) => {
-            for chr in lst.children {
-                match chr {
-                    .Element(c) => {
-                        if c.named("sldId") {
-                            let v = parse_i64_or(c.get_attr("id") ?? "0", 0)
-                            if v > max_id {
-                                max_id = v
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        .None => {}
-    }
+    let rid = prs.pres_rels_add(REL_SLIDE.clone(), relative_target(prs.pres_uri.clone(), uri.clone()))?
     let sld_id = XmlElem.new("p:sldId")
-    sld_id.set_attr("id", "${max_id + 1i64}")
+    sld_id.set_attr("id", "${prs.next_sld_id}")
+    prs.next_sld_id += 1u64
     sld_id.set_attr("r:id", rid.clone())
     match prs.pres_doc.root.find("sldIdLst") {
-        .Some(lst) => {
-            let new_lst = XmlElem { name: lst.name.clone(), attrs: lst.attrs.clone(), children: lst.children.clone() }
-            new_lst.children.push(.Element(sld_id.clone()))
-            prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldIdLst", new_lst)
+        .Some(_) => {
+            let root_name: str = prs.pres_doc.root.name.clone()
+            let root_attrs: Vec<blood_pptx.XmlAttr> = prs.pres_doc.root.attrs.clone()
+            let orig_root = std.mem.replace(mut prs.pres_doc.root, XmlElem.new("p:presentation"))
+            let new_children: Vec<XmlNode> = Vec.new<XmlNode>()
+            for chr in move orig_root.children {
+                match chr {
+                    .Element(c) => {
+                        if c.named("sldIdLst") {
+                            let nc = c
+                            nc.children.push(.Element(sld_id.clone()))
+                            new_children.push(.Element(nc))
+                        } else {
+                            new_children.push(.Element(c))
+                        }
+                    }
+                    .Text(t) => new_children.push(.Text(t)),
+                    .Raw(r) => new_children.push(.Raw(r)),
+                }
+            }
+            prs.pres_doc.root = XmlElem { name: root_name, attrs: root_attrs, children: new_children }
         }
         .None => {
             let lst = XmlElem.new("p:sldIdLst")
@@ -358,7 +636,7 @@ pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 f
         }
     }
     prs.pres_dirty = true
-    prs.slides.push(SlideState { uri: uri.clone(), doc: doc.clone(), dirty: false })
+    prs.slides.push(SlideState { uri: uri.clone(), doc: .Some(doc.clone()), dirty: false })
     prs.slides.len() - 1u64
 }
 
@@ -379,14 +657,7 @@ pub fn Presentation.remove_slide(mut prs: Presentation, index: u64) -> () fails 
                 }
                 let new_lst = rebuild_without_child_at(lst.clone(), bad_rid_pos)
                 prs.pres_doc.root = prs.pres_doc.root.with_child_replaced("sldIdLst", new_lst)
-                let rels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
-                let kept: Vec<Rel> = Vec.new<Rel>()
-                for r in rels {
-                    if r.id != rid.clone() {
-                        kept.push(r.clone())
-                    }
-                }
-                opc_save_rels(mut prs.archive, prs.pres_uri.clone(), kept.view_of())?
+                prs.pres_rels_retain(rid.clone())?
             }
         }
         .None => {}
@@ -489,6 +760,20 @@ priv fn master_uris(prs: Presentation) -> Vec<str> fails { PptxError } {
 }
 
 pub fn Presentation.slide_layouts(prs: Presentation) -> Vec<SlideLayout> {
+    if prs.layouts_ready {
+        return prs.layouts_cache.clone()
+    }
+    prs.compute_slide_layouts()
+}
+
+priv fn Presentation.ensure_layouts(mut prs: Presentation) {
+    if !prs.layouts_ready {
+        prs.layouts_cache = prs.compute_slide_layouts()
+        prs.layouts_ready = true
+    }
+}
+
+priv fn Presentation.compute_slide_layouts(prs: Presentation) -> Vec<SlideLayout> {
     let out: Vec<SlideLayout> = Vec.new<SlideLayout>()
     let masters = try { master_uris(prs)? } catch { _ => Vec.new<str>() }
     let mi: u64 = 0u64

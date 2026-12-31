@@ -15,6 +15,46 @@ slide.set_shape_text(mut prs, id.to_u32(), blood_pptx.TextFrame.plain("Hello"))?
 prs.save("deck.pptx")?
 ```
 
+## `.deck.md` quick start
+
+Write a deck as Markdown-like spec (`.deck.md`, or the 1:1 `.deck.json`):
+
+```markdown
+---
+title: Demo
+size: 16:9
+theme:
+  bg: #0F172A
+  fg: #F8FAFC
+---
+@layout: title
+# Demo deck
+## Built from a text spec
+
+:::notes
+Say hello, then demo the table.
+:::
+---
+@layout: title-body
+# Results
+
+| Metric | Value |
+|---|---:|
+| Slides | 2 |
+| Deps | 0 |
+
+- bullet one
+- bullet **two**
+```
+
+```sh
+bppt new spec.md -o deck.pptx
+bppt check spec.md        # validate only (line:col errors)
+```
+
+Full example: [`examples/quarterly.deck.md`](examples/quarterly.deck.md) ·
+LLM prompt card: [`docs/LLM-PROMPT-CARD.md`](docs/LLM-PROMPT-CARD.md) (33 lines).
+
 ## Dependencies (hard rule)
 
 `blood-pptx` and the `bppt` CLI are **100% pure native Blood with zero outside runtime dependencies**:
@@ -122,3 +162,73 @@ blood build --release bppt.main -o bin/bppt
 ## License
 
 MIT (see `LICENSE`). Bundled Carlito fonts are under the SIL Open Font License 1.1 (see `LICENSE-FONTS`). Test fixtures are CC0-1.0 (see `tests/fixtures/SOURCES.md`).
+
+
+## Performance
+
+Measured on the final v0.2 head (bench commit `cdfe498`, 2026-12-31) with
+the harness in `bench/` — full tables in
+[`bench/results/v0.2.md`](bench/results/v0.2.md), per-change before/after in
+[`bench/results/CHANGES.md`](bench/results/CHANGES.md), memory design in
+[`docs/MEMORY.md`](docs/MEMORY.md).
+
+### std_1000 (1,000 slides, 2,143,261 bytes) — median ms / peak RSS MB
+
+| Op | blood-pptx | python-pptx | pptxgenjs | Apache POI |
+|---|---:|---:|---:|---:|
+| open | 126.21 / 16.0 | 415.71 / 96.3 | N/A | 2114.53 / 342.3 |
+| extract_text | 25.97 / 16.0 | 609.93 / 97.0 | N/A | 2282.53 / 365.1 |
+| edit_one_run | 10.19 / 16.0 | 398.61 / 96.5 | N/A | 2211.64 / 351.7 |
+| save | 24.39 / 16.0 | 803.37 / 99.1 | N/A | 3104.61 / 534.2 |
+| create | 999.20 / 19.0 | 2279.38 / 52.2 | 367.86 / 166.5 | 3342.26 / 519.1 |
+| preview_1 | 23.93 / 19.1 | N/A | N/A | 2564.02 / 381.4 |
+
+### Memory budget: 1,000 slides + 400 MB media (422,277,258 bytes)
+
+Every blood-pptx op stays at **19–20 MB peak RSS** (target <100 MB),
+against python-pptx at ~500 MB and Apache POI at ~1.3–2.5 GB:
+
+| Op | blood-pptx | python-pptx | Apache POI |
+|---|---:|---:|---:|
+| open | 129.26 ms / 19.1 MB | 855.41 / 499.1 | 3170.84 / 1336.4 |
+| extract_text | 26.61 / 19.1 | 1039.36 / 499.2 | 3260.97 / 1354.5 |
+| edit_one_run | 9.90 / 19.1 | 842.14 / 499.1 | 3021.00 / 1366.6 |
+| save | 519.01 / 19.1 | 10703.43 / 501.7 | 13508.71 / 1664.2 |
+| create | 3184.26 / 19.4 | 14464.57 / 459.6 | 35919.18 / 2494.9 |
+| preview_1 | 52.92 / 19.8 | N/A | 3674.08 / 1450.2 |
+
+### v0.1 → v0.2 wins (std_1000 / mem_budget, from CHANGES.md)
+
+| Change | Before | After |
+|---|---|---|
+| Index maps + caches (counters, layouts, pres rels, content-types) | std_1000 open 360.2 ms (35.2 MB) | 126.2 ms (16.0 MB) |
+| Lazy slides | std_1000 preview_1 142.3 ms (42.2 MB) | 23.9 ms (19.1 MB) |
+| SAX extract | std_1000 extract_text 267.8 ms (35.2 MB) | 26.0 ms (16.0 MB) |
+| Streaming zip passthrough + raised caps | mem_budget open/extract/edit/save/preview **FAIL** (zip caps) | all ok, 19.1 MB RSS |
+| Direct XML writer for create | std_1000 create 6516.0 ms (29.6 MB) | 999.2 ms (19.0 MB) |
+| File-backed media (create) | mem_budget create 527454.9 ms (832.7 MB) | 3184.3 ms (19.4 MB) |
+| Slide-only preview load | mem_budget preview_1 FAIL (811 MB in round-1 interim) | 52.9 ms (19.8 MB) |
+
+### Method
+
+- Machine: Intel(R) Xeon(R) Processor, 4 cores, 16 GB RAM, Linux
+  6.12.120+ x86_64 (one Linux VM).
+- Blood 0.0.28 (`#de7e0ab5`); all tools built `--release`.
+- Median of 5 runs per cell (3 for decks over 50 MB), plus 1 warmup;
+  peak RSS = median `ru_maxrss` via `os.wait4` in isolated child processes.
+- Tool versions: python-pptx 1.0.2, pptxgenjs 4.0.1, Apache POI 5.3.0,
+  Python 3.12.3, Node v24.24.0, Java 21.0.13.1 (OpenJDK).
+- Commit measured: `cdfe498` (2026-12-31). Raw data:
+  [`bench/results/v0.2.json`](bench/results/v0.2.json).
+
+### Caveats
+
+- pptxgenjs can only create decks (write-only library) and is faster at
+  create (367.86 vs 999.20 ms at 1,000 slides); its output there is
+  6,747,412 bytes vs blood-pptx's 2,143,261 — different, simpler content
+  (no notes/embeddings). Media create is N/A (base64 embedding parity).
+- python-pptx has no preview renderer (preview cells N/A).
+- Preview fidelity limits: see [Preview support & gaps](#preview-support--gaps).
+- The edit path still uses the clone-heavy value DOM (the arena DOM is
+  deferred); the direct writer bypasses it for spec/create flows only.
+- Numbers are from one Linux VM; treat cross-machine comparisons as indicative.

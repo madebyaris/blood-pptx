@@ -1,0 +1,60 @@
+{
+  "title": "Q4 Engineering Review",
+  "author": "Platform Team",
+  "size": "16:9",
+  "theme": {
+    "bg": "#0F172A",
+    "fg": "#F8FAFC",
+    "accent": "#38BDF8",
+    "accent2": "#818CF8",
+    "font_title": "Carlito",
+    "font_body": "Carlito"
+  },
+  "slides": [
+    {
+      "layout": "title",
+      "title": "Q4 Engineering Review",
+      "subtitle": "Latency, Memory & Shipping Velocity",
+      "notes": "Welcome everyone. Keep intro under 2 minutes."
+    },
+    {
+      "layout": "title-body",
+      "title": "Key Highlights",
+      "bullets": [
+        { "level": 0, "text": "Cut p50 extract-text latency by **8x**" },
+        { "level": 1, "text": "Replaced linear ZIP scans with SIMD-backed maps" },
+        { "level": 1, "text": "Added zero-DOM SAX text extraction" },
+        { "level": 0, "text": "Kept 400 MB media decks under **25 MB RSS**" },
+        { "level": 1, "text": "Streamed untouched ZIP entries in 64 KiB chunks" }
+      ],
+      "notes": "Point out that all gains are 100% pure Blood with zero C deps."
+    },
+    {
+      "layout": "two-column",
+      "title": "Benchmarks & Architecture",
+      "slot": "right",
+      "table": {
+        "headers": ["Deck", "v0.1 (ms)", "v0.2 (ms)"],
+        "rows": [
+          ["10 slides", "1.6", "0.9"],
+          ["100 slides", "8.7", "2.1"],
+          ["1,000 slides", "131.3", "12.4"]
+        ]
+      },
+      "chart": {
+        "kind": "column",
+        "title": "Extract-Text Latency (ms)",
+        "categories": ["10s", "100s", "1000s"],
+        "series": [
+          { "name": "v0.1", "values": [1.6, 8.7, 131.3] },
+          { "name": "v0.2", "values": [0.9, 2.1, 12.4] }
+        ]
+      }
+    },
+    {
+      "layout": "title-only",
+      "title": "System Diagram",
+      "image": { "path": "diagram.png", "x": "1.5in", "y": "1.8in", "w": "10in", "fit": "contain" }
+    }
+  ]
+}

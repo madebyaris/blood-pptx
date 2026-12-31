@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "tag": "baseline-v01",
+  "source": "Measured on this machine 2026-12-31: v0.1 core (origin/main 784331f) + bench CLI commands, blood-only bench run (median of 5, 3 heavy; mem create re-measured as single timed run). The original baseline-v01.json was lost untracked; values transcribed from bench stdout.",
+  "toolchains": {
+    "blood_pptx_cli": "0.2.0 (v0.1 library + bench commands)"
+  },
+  "cases": [
+    {
+      "deck": "std_10",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": 2.508,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_10",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": 2.278,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_10",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": 1.421,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_10",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": 2.329,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_10",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 7.623,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_10",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": 15.732,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": 16.37,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": 15.639,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": 5.753,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": 8.688,
+      "peak_rss_mb": 15.79,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 106.084,
+      "peak_rss_mb": 16.04,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_100",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": 21.168,
+      "peak_rss_mb": 16.04,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": 360.222,
+      "peak_rss_mb": 35.25,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": 267.768,
+      "peak_rss_mb": 35.25,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": 118.235,
+      "peak_rss_mb": 35.38,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": 130.203,
+      "peak_rss_mb": 37.63,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 6516.032,
+      "peak_rss_mb": 29.63,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "std_1000",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": 142.292,
+      "peak_rss_mb": 42.17,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": 194.578,
+      "peak_rss_mb": 39.38,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": 263.189,
+      "peak_rss_mb": 39.8,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": 71.453,
+      "peak_rss_mb": 39.75,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": 71.553,
+      "peak_rss_mb": 40.5,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 806.07,
+      "peak_rss_mb": 28.0,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "text_heavy_100",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": 119.203,
+      "peak_rss_mb": 51.77,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 76049.971,
+      "peak_rss_mb": 814.44,
+      "status": "ok",
+      "error": ""
+    },
+    {
+      "deck": "img_heavy_200x2mb",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "open",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "extract_text",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "edit_one_run",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "save",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "create",
+      "tool": "blood-pptx",
+      "median_ms": 527454.926,
+      "peak_rss_mb": 832.71,
+      "status": "ok",
+      "error": "mem create single-run re-measure (see CHANGES)"
+    },
+    {
+      "deck": "mem_budget_1000x400mb",
+      "op": "preview_1",
+      "tool": "blood-pptx",
+      "median_ms": null,
+      "peak_rss_mb": null,
+      "status": "fail",
+      "error": "zip caps: Archive.from_bytes default limits (256MiB archive/128MiB inflated) reject 400MB deck"
+    }
+  ]
+}

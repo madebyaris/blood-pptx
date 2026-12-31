@@ -1,0 +1,116 @@
+namespace blood_pptx
+
+test "parse deck md basic" {
+    let text: str = "---\ntitle: Hi\nauthor: A\nsize: 16:9\ntheme:\n  bg: #0F172A\n  accent: #38BDF8\n---\n@layout: title\n# Hello **World**\n## Sub\n\n:::notes\nremember this\n:::\n---\n@layout: title-body\n# Bullets\n\n- one\n  - nested **bold**\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+    let spec: DeckSpec = match parse_deck_md(text) {
+        .Err(errs) => {
+            fail PptxError.InvalidArgument { message: "parse failed: ${errs.len()} errors".clone() }
+        },
+        .Ok(s) => s,
+    }
+    assert spec.title == "Hi"
+    assert spec.theme.bg == "0F172A"
+    assert spec.slides.len() == 2u64
+    assert spec.slides[0].notes == "remember this"
+    assert spec.slides[1].paras.len() == 2u64
+    assert spec.slides[1].paras[1].level == 1u64
+    provide { std.sys.MemFs } {
+        let prs: Presentation = Presentation.from_spec(spec.clone())?
+        assert prs.slide_count() == 2u64
+        let extracted = prs.extract_text(true)?
+        let all: str = ""
+        for st in extracted.view_of() {
+            for b in st.blocks.view_of() {
+                all.push(b.clone())
+                all.push("\n")
+            }
+            match st.title.clone() {
+                .Some(t) => {
+                    all.push(t.clone())
+                    all.push("\n")
+                }
+                .None => {}
+            }
+        }
+        assert all.contains("Hello")
+        assert all.contains("nested")
+    }
+}
+
+test "spec errors carry line col" {
+    let text: str = "@layout: blank\n# Title on blank\n"
+    match parse_deck_md(text) {
+        .Err(errs) => {
+            assert errs.len() >= 1u64
+            assert errs[0].span.line == 2u64
+            assert spec_error_code_name(errs[0].code) == "MissingPlaceholder"
+        },
+        .Ok(_) => assert false,
+    }
+    let text3: str = "@layout: title-body\n# T\n\n| A | B |\n|---|---|\n| 1 |\n"
+    match parse_deck_md(text3) {
+        .Err(errs3) => {
+            assert errs3.len() >= 1u64
+            assert spec_error_code_name(errs3[0].code) == "RaggedTable"
+            assert errs3[0].span.line == 6u64
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "deck json roundtrip via bridge" {
+    let md: str = "---\ntitle: J\n---\n@layout: title-body\n# JsonDeck\n\n- alpha\n- beta\n"
+    let spec: DeckSpec = match parse_deck_md(md) {
+        .Ok(s) => s,
+        .Err(_) => fail PptxError.InvalidArgument { message: "md parse" },
+    }
+    let json: str = deck_spec_to_json(spec.clone())
+    let spec2: DeckSpec = match parse_deck_json(json.clone()) {
+        .Ok(s2) => s2,
+        .Err(errs) => fail PptxError.InvalidArgument { message: "json parse: ${errs.len()} errors".clone() },
+    }
+    assert spec2.slides.len() == 1u64
+    provide { std.sys.MemFs } {
+        let prs: Presentation = Presentation.from_spec(spec2.clone())?
+        let extracted = prs.extract_text(false)?
+        let all: str = ""
+        for st in extracted.view_of() {
+            for b in st.blocks.view_of() {
+                all.push(b.clone())
+            }
+        }
+        assert all.contains("JsonDeck")
+        assert all.contains("alpha")
+    }
+}
+
+test "chart spec parses" {
+    let md: str = "@layout: two-column\n# Charts\n\n@slot: right\n```chart column title=\"Latency\"\ncategories: 10s, 100s\nseries \"v0.1\": 1.6, 8.7\nseries \"v0.2\": 0.9, 2.1\n```\n"
+    let spec: DeckSpec = match parse_deck_md(md) {
+        .Ok(s) => s,
+        .Err(errs) => fail PptxError.InvalidArgument { message: "chart parse: ${errs.len()} errors".clone() },
+    }
+    assert spec.slides.len() == 1u64
+    if spec.slides[0].chart is .Some(ch) {
+        assert ch.kind == "column"
+        assert ch.cats.len() == 2u64
+        assert ch.series_names.len() == 2u64
+    } else {
+        assert false
+    }
+}
+
+test "spec build deterministic bytes" {
+    let md: str = "---\ntitle: Det\n---\n@layout: title-body\n# Same\n\n- deterministic\n"
+    let spec: DeckSpec = match parse_deck_md(md) {
+        .Ok(s) => s,
+        .Err(_) => fail PptxError.InvalidArgument { message: "parse" },
+    }
+    provide { std.sys.MemFs } {
+        let prs1: Presentation = Presentation.from_spec(spec.clone())?
+        let bytes1: Vec<u8> = prs1.to_bytes()?
+        let prs2: Presentation = Presentation.from_spec(spec.clone())?
+        let bytes2: Vec<u8> = prs2.to_bytes()?
+        assert bytes1.view_of() == bytes2.view_of()
+    }
+}

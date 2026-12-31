@@ -69,7 +69,7 @@ pub fn crop_pixels(src: image.Image, x: i64, y: i64, w: i64, h: i64) -> image.Im
 
 /// Solid-filled RGBA8 image.
 pub fn solid_image(w: u32, h: u32, color: blood_pptx.RgbColor) -> image.Image {
-    let pixels: Vec<u8> = Vec.new<u8>()
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
     let i = w.to_u64() * h.to_u64()
     while i > 0u64 {
         pixels.push(color.r)

@@ -1,0 +1,232 @@
+namespace blood_pptx
+
+// Declarative slide model + fluent DeckBuilder (the python-pptx-style
+// Presentation API in presentation.blood stays untouched).
+
+pub struct RunSpec {
+    pub text: str,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
+    pub color: str,
+}
+
+pub fn run_plain(text: str) -> RunSpec {
+    RunSpec { text: text.clone(), bold: false, italic: false, mono: false, color: "" }
+}
+
+pub struct ParaSpec {
+    pub level: u64,
+    pub ordered: bool,
+    pub runs: Vec<RunSpec>,
+}
+
+pub struct TableData {
+    pub headers: Vec<str>,
+    pub rows: Vec<Vec<str>>,
+}
+
+pub struct ImageData {
+    pub source: str,
+    pub file_path: str = "",
+    pub fit: str,
+    pub bytes: Vec<u8>,
+    pub ext: str,
+    pub x_emu: u64,
+    pub y_emu: u64,
+    pub w_emu: u64,
+    pub h_emu: u64,
+}
+
+pub struct ChartData {
+    pub kind: str,
+    pub title: str,
+    pub cats: Vec<str>,
+    pub series_names: Vec<str>,
+    pub series_vals: Vec<Vec<f64>>,
+}
+
+pub struct SlideSpec {
+    pub layout: str,
+    pub bg: str,
+    pub title_runs: Vec<RunSpec>,
+    pub subtitle_runs: Vec<RunSpec>,
+    pub paras: Vec<ParaSpec>,
+    pub left_paras: Vec<ParaSpec>,
+    pub right_paras: Vec<ParaSpec>,
+    pub table: Option<TableData>,
+    pub table_right: bool,
+    pub image: Option<ImageData>,
+    pub chart: Option<ChartData>,
+    pub chart_right: bool,
+    pub notes: str,
+}
+
+pub fn slide_spec_new(layout: str) -> SlideSpec {
+    SlideSpec {
+        layout: layout.clone(),
+        bg: "",
+        title_runs: Vec.new<RunSpec>(),
+        subtitle_runs: Vec.new<RunSpec>(),
+        paras: Vec.new<ParaSpec>(),
+        left_paras: Vec.new<ParaSpec>(),
+        right_paras: Vec.new<ParaSpec>(),
+        table: .None,
+        table_right: false,
+        image: .None,
+        chart: .None,
+        chart_right: false,
+        notes: "",
+    }
+}
+
+pub struct ThemeSpec {
+    pub bg: str,
+    pub fg: str,
+    pub accent: str,
+    pub accent2: str,
+    pub muted: str,
+    pub font_title: str,
+    pub font_body: str,
+}
+
+pub fn theme_default() -> ThemeSpec {
+    ThemeSpec {
+        bg: "FFFFFF",
+        fg: "1F2937",
+        accent: "2563EB",
+        accent2: "7C3AED",
+        muted: "6B7280",
+        font_title: "Carlito",
+        font_body: "Carlito",
+    }
+}
+
+pub struct DeckSpec {
+    pub title: str,
+    pub author: str,
+    pub wide: bool,
+    pub theme: ThemeSpec,
+    pub slides: Vec<SlideSpec>,
+}
+
+pub fn deck_spec_new() -> DeckSpec {
+    DeckSpec {
+        title: "",
+        author: "",
+        wide: true,
+        theme: theme_default(),
+        slides: Vec.new<SlideSpec>(),
+    }
+}
+
+// Fluent builder: mutate in place, then build() (or compile a DeckSpec).
+pub struct DeckBuilder {
+    pub spec: DeckSpec,
+    pub cur: Option<SlideSpec>,
+}
+
+pub fn deck_builder_new() -> DeckBuilder {
+    DeckBuilder { spec: deck_spec_new(), cur: .None }
+}
+
+pub fn DeckBuilder.size_16_9(move b: DeckBuilder) -> DeckBuilder {
+    b.spec.wide = true
+    b
+}
+
+pub fn DeckBuilder.size_4_3(move b: DeckBuilder) -> DeckBuilder {
+    b.spec.wide = false
+    b
+}
+
+pub fn DeckBuilder.title(move b: DeckBuilder, title: str) -> DeckBuilder {
+    b.spec.title = title.clone()
+    b
+}
+
+pub fn DeckBuilder.author(move b: DeckBuilder, author: str) -> DeckBuilder {
+    b.spec.author = author.clone()
+    b
+}
+
+pub fn DeckBuilder.theme(move b: DeckBuilder, move theme: ThemeSpec) -> DeckBuilder {
+    b.spec.theme = theme
+    b
+}
+
+pub fn DeckBuilder.begin_slide(move b: DeckBuilder, layout: str) -> DeckBuilder {
+    if b.cur is .Some(prev) {
+        b.spec.slides.push(prev.clone())
+    }
+    b.cur = .Some(slide_spec_new(layout))
+    b
+}
+
+pub fn DeckBuilder.slide_title(move b: DeckBuilder, text: str) -> DeckBuilder {
+    if b.cur is .Some(_) {
+        let cur: SlideSpec = match b.cur {
+            .Some(c) => c,
+            .None => slide_spec_new("blank"),
+        }
+        let nc: SlideSpec = cur.clone()
+        nc.title_runs = [run_plain(text)]
+        b.cur = .Some(nc)
+    }
+    b
+}
+
+pub fn DeckBuilder.slide_subtitle(move b: DeckBuilder, text: str) -> DeckBuilder {
+    if b.cur is .Some(_) {
+        let cur: SlideSpec = match b.cur {
+            .Some(c) => c,
+            .None => slide_spec_new("blank"),
+        }
+        let nc: SlideSpec = cur.clone()
+        nc.subtitle_runs = [run_plain(text)]
+        b.cur = .Some(nc)
+    }
+    b
+}
+
+pub fn DeckBuilder.bullet(move b: DeckBuilder, level: u64, text: str) -> DeckBuilder {
+    if b.cur is .Some(_) {
+        let cur: SlideSpec = match b.cur {
+            .Some(c) => c,
+            .None => slide_spec_new("blank"),
+        }
+        let nc: SlideSpec = cur.clone()
+        nc.paras.push(ParaSpec { level: level, ordered: false, runs: [run_plain(text)] })
+        b.cur = .Some(nc)
+    }
+    b
+}
+
+pub fn DeckBuilder.notes(move b: DeckBuilder, text: str) -> DeckBuilder {
+    if b.cur is .Some(_) {
+        let cur: SlideSpec = match b.cur {
+            .Some(c) => c,
+            .None => slide_spec_new("blank"),
+        }
+        let nc: SlideSpec = cur.clone()
+        nc.notes = text.clone()
+        b.cur = .Some(nc)
+    }
+    b
+}
+
+pub fn DeckBuilder.end_slide(move b: DeckBuilder) -> DeckBuilder {
+    if b.cur is .Some(prev) {
+        b.spec.slides.push(prev.clone())
+        b.cur = .None
+    }
+    b
+}
+
+pub fn DeckBuilder.spec(move b: DeckBuilder) -> DeckSpec {
+    if b.cur is .Some(prev) {
+        b.spec.slides.push(prev.clone())
+        b.cur = .None
+    }
+    b.spec
+}
