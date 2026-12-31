@@ -143,7 +143,7 @@ priv fn run_info(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1u8
         }
     }
-    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+    let prs = try { blood_pptx.Presentation.open_streaming(path.clone())? } catch { e => {
         std.sys.Stdio.eprintln("bppt info: $e")
         return 1u8
     } }
@@ -217,7 +217,7 @@ priv fn run_extract(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1u8
         }
     }
-    let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
+    let prs = try { blood_pptx.Presentation.open_streaming(path.clone())? } catch { e => {
         std.sys.Stdio.eprintln("bppt extract-text: $e")
         return 1u8
     } }

@@ -1,0 +1,722 @@
+namespace blood_pptx
+
+// Streaming ZIP reader/writer (central-directory-only open, 64 KiB raw
+// passthrough). Ported from the v0.2 scratch implementation; see
+// docs/MEMORY.md. Used by Presentation.open_streaming/save_streaming.
+
+// Pure-Blood ZIP reader/writer (std only). Deterministic: fixed 1980-01-01
+// DOS timestamp, UTF-8 flag, no extra fields unless ZIP64 is required.
+
+pub enum ZipError { BadZip, BadCrc, Unsupported, TooLarge, BadXml, NotFound }
+
+pub struct ZipEntryMeta {
+    pub path: str,
+    pub method: u32,
+    pub crc: u32,
+    pub comp_size: u64,
+    pub raw_size: u64,
+    pub local_off: u64,
+    pub data_off: u64,
+}
+
+pub fn u16le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+pub fn u32le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+pub fn u64le(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (d[at + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    v
+}
+
+priv fn put_u16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u16_le(v.to_u16())
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+const ZIP64_SIG: u64 = 0x06064b50
+const EOCD_SIG: u64 = 0x06054b50
+const CD_SIG: u64 = 0x02014b50
+const LOCAL_SIG: u64 = 0x04034b50
+
+// Parse the central directory of an in-memory archive. Returns entries in
+// central-directory order. ZIP64 end-of-central-directory is honoured.
+pub fn zip_read_central(data: [u8]) -> Vec<ZipEntryMeta> fails { ZipError } {
+    if data.len() < 22 { fail .BadZip }
+    // Find EOCD by scanning backwards.
+    let eocd: u64 = u64.MAX
+    let i: u64 = data.len() - 22
+    loop {
+        if u32le(data, i) == EOCD_SIG {
+            eocd = i
+            break
+        }
+        if i == 0 { break }
+        i = i - 1
+    }
+    if eocd == u64.MAX { fail .BadZip }
+    let count: u64 = u16le(data, eocd + 10)
+    let cd_size: u64 = u32le(data, eocd + 12)
+    let cd_off: u64 = u32le(data, eocd + 16)
+    if count == 0xFFFFu64 || cd_off == 0xFFFFFFFFu64 || cd_size == 0xFFFFFFFFu64 {
+        // ZIP64 EOCD locator sits 20 bytes before the EOCD.
+        if eocd < 20 { fail .BadZip }
+        let loc = eocd - 20
+        if u32le(data, loc) != 0x07064b50u64 { fail .BadZip }
+        let z64off = u64le(data, loc + 8)
+        if z64off + 56 > data.len() || u32le(data, z64off) != ZIP64_SIG { fail .BadZip }
+        count = u64le(data, z64off + 32)
+        cd_size = u64le(data, z64off + 40)
+        cd_off = u64le(data, z64off + 48)
+    }
+    if cd_off + cd_size > data.len() { fail .BadZip }
+    let out: Vec<ZipEntryMeta> = Vec.new<ZipEntryMeta>()
+    let p: u64 = cd_off
+    let n: u64 = 0
+    while n < count {
+        if p + 46 > data.len() || u32le(data, p) != CD_SIG { fail .BadZip }
+        let flags: u64 = u16le(data, p + 8)
+        if (flags & 1u64) != 0 { fail .Unsupported }
+        let method: u32 = u16le(data, p + 10).to_u32()
+        let crc: u32 = u32le(data, p + 16).to_u32()
+        let comp: u64 = u32le(data, p + 20)
+        let raw: u64 = u32le(data, p + 24)
+        let nlen: u64 = u16le(data, p + 28)
+        let elen: u64 = u16le(data, p + 30)
+        let clen: u64 = u16le(data, p + 32)
+        let loff: u64 = u32le(data, p + 42)
+        let name_bytes: [u8] = data[p + 46..p + 46 + nlen]
+        let path: str = try { std.text.from_utf8(name_bytes.to_vec())? } catch { std.Malformed { .. } => fail .BadZip }
+        // ZIP64 extra field (id 0x0001): raw, comp, offset in order for 0xFFFFFFFF fields.
+        let e: u64 = p + 46 + nlen
+        let eend: u64 = e + elen
+        while e + 4 <= eend {
+            let fid: u64 = u16le(data, e)
+            let fsz: u64 = u16le(data, e + 2)
+            if fid == 1 {
+                let q: u64 = e + 4
+                if raw == 0xFFFFFFFFu64 {
+                    raw = u64le(data, q)
+                    q = q + 8
+                }
+                if comp == 0xFFFFFFFFu64 {
+                    comp = u64le(data, q)
+                    q = q + 8
+                }
+                if loff == 0xFFFFFFFFu64 {
+                    loff = u64le(data, q)
+                    q = q + 8
+                }
+            }
+            e = e + 4 + fsz
+        }
+        if loff + 30 > data.len() || u32le(data, loff) != LOCAL_SIG { fail .BadZip }
+        let lnlen: u64 = u16le(data, loff + 26)
+        let lelen: u64 = u16le(data, loff + 28)
+        out.push(ZipEntryMeta { path: path, method: method, crc: crc, comp_size: comp, raw_size: raw, local_off: loff, data_off: loff + 30 + lnlen + lelen })
+        p = p + 46 + nlen + elen + clen
+        n = n + 1
+    }
+    out
+}
+
+pub fn zip_inflate_entry(data: [u8], m: ZipEntryMeta) -> Vec<u8> fails { ZipError } {
+    if m.data_off + m.comp_size > data.len() { fail .BadZip }
+    let comp: [u8] = data[m.data_off..m.data_off + m.comp_size]
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.method == 0 {
+        out = comp.to_vec()
+    } else if m.method == 8 {
+        out = try { std.compress.deflate.inflate_raw(comp, 1073741824)? } catch { _ => fail .BadZip }
+    } else {
+        fail .Unsupported
+    }
+    if std.hash.crc32(out.view_of()) != m.crc { fail .BadCrc }
+    out
+}
+
+pub struct OutPart {
+    pub path: str,
+    pub file_path: str = "",
+    pub bytes: Vec<u8>,
+    pub stored: bool,
+    pub pass: Option<ZipEntryMeta>,
+    // In-memory raw-compressed passthrough: bytes already compressed.
+    pub pass_mem: Option<ZipEntryMeta> = .None,
+}
+
+pub struct WrittenMeta {
+    pub path: str,
+    pub method: u32,
+    pub crc: u32,
+    pub comp_size: u64,
+    pub raw_size: u64,
+    pub local_off: u64,
+}
+
+priv fn dos_date() -> u64 {
+    33
+}
+
+// Write one local header for `meta` at `off` into `hdr`. Sizes may be the
+// ZIP64 sentinels when need64.
+priv fn write_local_header(mut hdr: std.bytes.Bytes, path: str, method: u64, crc: u64, comp: u64, raw: u64, need64: bool) {
+    put_u32(mut hdr, LOCAL_SIG)
+    put_u16(mut hdr, if need64 { 45 } else { 20 })
+    put_u16(mut hdr, 0x800)
+    put_u16(mut hdr, method)
+    put_u16(mut hdr, 0)
+    put_u16(mut hdr, dos_date())
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { crc })
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { comp })
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { raw })
+    put_u16(mut hdr, path.len())
+    put_u16(mut hdr, if need64 { 20 } else { 0 })
+    hdr.push_str(path)
+    if need64 {
+        put_u16(mut hdr, 1)
+        put_u16(mut hdr, 16)
+        put_u64(mut hdr, raw)
+        put_u64(mut hdr, comp)
+    }
+}
+
+priv fn write_central_header(mut hdr: std.bytes.Bytes, path: str, method: u32, crc: u32, comp_size: u64, raw_size: u64, local_off: u64, need64: bool) {
+    put_u32(mut hdr, CD_SIG)
+    put_u16(mut hdr, 45)
+    put_u16(mut hdr, 20)
+    put_u16(mut hdr, 0x800)
+    put_u16(mut hdr, method.to_u64())
+    put_u16(mut hdr, 0)
+    put_u16(mut hdr, dos_date())
+    put_u32(mut hdr, crc.to_u64())
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { comp_size })
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { raw_size })
+    put_u16(mut hdr, path.len())
+    put_u16(mut hdr, if need64 { 28 } else { 0 })
+    put_u16(mut hdr, 0)
+    put_u16(mut hdr, 0)
+    put_u16(mut hdr, 0)
+    put_u32(mut hdr, 0)
+    put_u32(mut hdr, if need64 { 0xFFFFFFFF } else { local_off })
+    hdr.push_str(path)
+    if need64 {
+        put_u16(mut hdr, 1)
+        put_u16(mut hdr, 24)
+        put_u64(mut hdr, raw_size)
+        put_u64(mut hdr, comp_size)
+        put_u64(mut hdr, local_off)
+    }
+}
+
+priv fn write_end(mut out: std.bytes.Bytes, count: u64, cd_off: u64, cd_size: u64, need64: bool) {
+    if need64 {
+        let z64off: u64 = out.len()
+        put_u32(mut out, ZIP64_SIG)
+        put_u64(mut out, 44)
+        put_u16(mut out, 45)
+        put_u16(mut out, 45)
+        put_u32(mut out, 0)
+        put_u32(mut out, 0)
+        put_u64(mut out, count)
+        put_u64(mut out, count)
+        put_u64(mut out, cd_size)
+        put_u64(mut out, cd_off)
+        put_u32(mut out, 0x07064b50)
+        put_u32(mut out, 0)
+        put_u64(mut out, z64off)
+        put_u32(mut out, 1)
+    }
+    put_u32(mut out, EOCD_SIG)
+    put_u16(mut out, 0)
+    put_u16(mut out, 0)
+    put_u16(mut out, if need64 { 0xFFFF } else { count })
+    put_u16(mut out, if need64 { 0xFFFF } else { count })
+    put_u32(mut out, if need64 { 0xFFFFFFFF } else { cd_size })
+    put_u32(mut out, if need64 { 0xFFFFFFFF } else { cd_off })
+    put_u16(mut out, 0)
+}
+
+priv fn needs_zip64(off: u64, comp: u64, raw: u64, count: u64) -> bool {
+    off > 0xFFFFFFFFu64 || comp > 0xFFFFFFFFu64 || raw > 0xFFFFFFFFu64 || count > 0xFFFFu64
+}
+
+// Assemble a deterministic archive in memory (small decks / round-trips).
+pub fn zip_write(move parts: Vec<OutPart>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let written: Vec<WrittenMeta> = Vec.new<WrittenMeta>()
+    let scratch = std.compress.deflate.CompressScratch.new()
+    for part in move parts {
+        let path: str = part.path
+        if part.pass is .Some(m) {
+            // Caller supplies compressed bytes in `bytes` for the in-memory path.
+            let hdr = std.bytes.Bytes.new()
+            let need64 = needs_zip64(out.len(), m.comp_size, m.raw_size, 0)
+            write_local_header(mut hdr, path, m.method.to_u64(), m.crc.to_u64(), m.comp_size, m.raw_size, need64)
+            written.push(WrittenMeta { path: path, method: m.method, crc: m.crc, comp_size: m.comp_size, raw_size: m.raw_size, local_off: out.len() })
+            out.push_bytes(hdr.view_of())
+            out.push_bytes(part.bytes.view_of())
+        } else {
+            let raw_len: u64 = part.bytes.len()
+            let comp: Vec<u8> = Vec.new<u8>()
+            let method: u64 = 8
+            if part.stored {
+                method = 0
+                comp = part.bytes.view_of().to_vec()
+            } else {
+                std.compress.deflate.deflate_with_scratch_into(part.bytes.view_of(), mut scratch, mut comp)
+                if comp.len() >= raw_len {
+                    method = 0
+                    comp = part.bytes.view_of().to_vec()
+                }
+            }
+            let crc: u32 = std.hash.crc32(part.bytes.view_of())
+            let need64 = needs_zip64(out.len(), comp.len(), raw_len, 0)
+            let hdr = std.bytes.Bytes.new()
+            write_local_header(mut hdr, path, method, crc.to_u64(), comp.len(), raw_len, need64)
+            written.push(WrittenMeta { path: path, method: method.to_u32(), crc: crc, comp_size: comp.len(), raw_size: raw_len, local_off: out.len() })
+            out.push_bytes(hdr.view_of())
+            out.push_bytes(comp.view_of())
+        }
+    }
+    let cd_off: u64 = out.len()
+    let cd_start_len: u64 = out.len()
+    let _ = cd_start_len
+    for w in written.view_of() {
+        let hdr = std.bytes.Bytes.new()
+        write_central_header(mut hdr, w.path, w.method, w.crc, w.comp_size, w.raw_size, w.local_off, needs_zip64(w.local_off, w.comp_size, w.raw_size, written.len()))
+        out.push_bytes(hdr.view_of())
+    }
+    let cd_size: u64 = out.len() - cd_off
+    let need64_all = needs_zip64(cd_off, cd_size, 0, written.len())
+    write_end(mut out, written.len(), cd_off, cd_size, need64_all)
+    std.bytes.Bytes.into_vec(out)
+}
+
+// ---- Streaming file-backed ZIP (needs { std.sys.Fs }) ----
+
+priv fn find_eocd(d: [u8], base: u64, total: u64) -> (u64, u64, u64, u64) fails { ZipError } {
+    if d.len() < 22 { fail .BadZip }
+    let i: u64 = d.len() - 22
+    loop {
+        if u32le(d, i) == EOCD_SIG {
+            let count: u64 = u16le(d, i + 10)
+            let cd_size: u64 = u32le(d, i + 12)
+            let cd_off: u64 = u32le(d, i + 16)
+            return (base + i, count, cd_size, cd_off)
+        }
+        if i == 0 { break }
+        i = i - 1
+    }
+    let _ = total
+    fail .BadZip
+}
+
+priv fn parse_cd_slice(cd: [u8], count: u64) -> Vec<ZipEntryMeta> fails { ZipError } {
+    let out: Vec<ZipEntryMeta> = Vec.new<ZipEntryMeta>()
+    let p: u64 = 0
+    let n: u64 = 0
+    while n < count {
+        if p + 46 > cd.len() || u32le(cd, p) != CD_SIG { fail .BadZip }
+        let flags: u64 = u16le(cd, p + 8)
+        if (flags & 1u64) != 0 { fail .Unsupported }
+        let method: u32 = u16le(cd, p + 10).to_u32()
+        let crc: u32 = u32le(cd, p + 16).to_u32()
+        let comp: u64 = u32le(cd, p + 20)
+        let raw: u64 = u32le(cd, p + 24)
+        let nlen: u64 = u16le(cd, p + 28)
+        let elen: u64 = u16le(cd, p + 30)
+        let clen: u64 = u16le(cd, p + 32)
+        let loff: u64 = u32le(cd, p + 42)
+        let path: str = try { std.text.from_utf8(cd[p + 46..p + 46 + nlen].to_vec())? } catch { std.Malformed { .. } => fail .BadZip }
+        let e: u64 = p + 46 + nlen
+        let eend: u64 = e + elen
+        while e + 4 <= eend {
+            let fid: u64 = u16le(cd, e)
+            let fsz: u64 = u16le(cd, e + 2)
+            if fid == 1 {
+                let q: u64 = e + 4
+                if raw == 0xFFFFFFFFu64 {
+                    raw = u64le(cd, q)
+                    q = q + 8
+                }
+                if comp == 0xFFFFFFFFu64 {
+                    comp = u64le(cd, q)
+                    q = q + 8
+                }
+                if loff == 0xFFFFFFFFu64 {
+                    loff = u64le(cd, q)
+                }
+            }
+            e = e + 4 + fsz
+        }
+        out.push(ZipEntryMeta { path: path, method: method, crc: crc, comp_size: comp, raw_size: raw, local_off: loff, data_off: 0 })
+        p = p + 46 + nlen + elen + clen
+        n = n + 1
+    }
+    out
+}
+
+priv fn fill_data_off(fd: std.os.Fd, move metas: Vec<ZipEntryMeta>) -> Vec<ZipEntryMeta> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let i: u64 = 0
+    while i < metas.len() {
+        let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = std.sys.Fs.read_at(fd, metas[i].local_off, 30, mut hdr)?
+        if got < 30 || u32le(hdr.view_of(), 0) != LOCAL_SIG { fail .BadZip }
+        let lnlen: u64 = u16le(hdr.view_of(), 26)
+        let lelen: u64 = u16le(hdr.view_of(), 28)
+        metas[i].data_off = metas[i].local_off + 30 + lnlen + lelen
+        i = i + 1
+    }
+    metas
+}
+
+// Read only the central directory (plus one local header per entry).
+pub fn zip_central_from_file(path: str) -> Vec<ZipEntryMeta> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = std.sys.Fs.size(fd)?
+    if size < 22 { fail .BadZip }
+    let tail_len: u64 = if size > 65600 { 65600 } else { size }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, size - tail_len, tail_len, mut tail)?
+    if got < tail_len { fail .BadZip }
+    let (_, count0, cd_size0, cd_off0) = find_eocd(tail.view_of(), size - tail_len, size)?
+    let count: u64 = count0
+    let cd_size: u64 = cd_size0
+    let cd_off: u64 = cd_off0
+    if count == 0xFFFFu64 || cd_off == 0xFFFFFFFFu64 || cd_size == 0xFFFFFFFFu64 {
+        // ZIP64 locator is the 20 bytes just before the EOCD.
+        let loc: u64 = size - tail_len + (tail.len() - 22) - 20
+        let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let lg: u64 = std.sys.Fs.read_at(fd, loc, 20, mut lb)?
+        if lg < 20 || u32le(lb.view_of(), 0) != 0x07064b50u64 { fail .BadZip }
+        let z64off: u64 = u64le(lb.view_of(), 8)
+        let zb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let zg: u64 = std.sys.Fs.read_at(fd, z64off, 56, mut zb)?
+        if zg < 56 || u32le(zb.view_of(), 0) != ZIP64_SIG { fail .BadZip }
+        count = u64le(zb.view_of(), 32)
+        cd_size = u64le(zb.view_of(), 40)
+        cd_off = u64le(zb.view_of(), 48)
+    }
+    if cd_off + cd_size > size { fail .BadZip }
+    let cd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_size)
+    let cg: u64 = std.sys.Fs.read_at(fd, cd_off, cd_size, mut cd)?
+    if cg < cd_size { fail .BadZip }
+    let metas: Vec<ZipEntryMeta> = parse_cd_slice(cd.view_of(), count)?
+    let filled: Vec<ZipEntryMeta> = fill_data_off(fd, move metas)?
+    filled
+}
+
+// Inflate one entry directly from disk without loading the whole archive.
+pub fn zip_read_entry_from_file(path: str, m: ZipEntryMeta) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, m.data_off, m.comp_size, mut raw)?
+    if got < m.comp_size { fail .BadZip }
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.method == 0 {
+        out = raw.view_of().to_vec()
+    } else if m.method == 8 {
+        out = try { std.compress.deflate.inflate_raw(raw.view_of(), 1073741824)? } catch { _ => fail .BadZip }
+    } else {
+        fail .Unsupported
+    }
+    if std.hash.crc32(out.view_of()) != m.crc { fail .BadCrc }
+    out
+}
+
+// Stream one untouched entry from src_fd to dst_fd in 64 KiB chunks:
+// zero inflate, zero deflate, zero whole-entry buffer.
+pub fn zip_copy_entry_streaming(src_fd: std.os.Fd, dst_fd: std.os.Fd, m: ZipEntryMeta, mut chunk: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < m.comp_size {
+        let want: u64 = if m.comp_size - done > 65536 { 65536 } else { m.comp_size - done }
+        chunk.clear()
+        let got: u64 = std.sys.Fs.read_at(src_fd, m.data_off + done, want, mut chunk)?
+        if got == 0 { break }
+        std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+        done = done + got
+    }
+    done
+}
+
+// Write an archive file atomically (temp sibling then rename). Parts whose
+// `pass` is set are copied raw from `src_path` when it is non-empty.
+pub fn zip_write_file(out_path: str, src_path: str, move parts: Vec<OutPart>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let tmp_path: str = "$out_path.bppt-tmp"
+    let dst_fd: std.os.Fd = std.sys.Fs.open(tmp_path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move dst_fd)
+    let written: Vec<WrittenMeta> = Vec.new<WrittenMeta>()
+    let offset: u64 = 0
+    let touched: u64 = 0
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let scratch = std.compress.deflate.CompressScratch.new()
+    for part in move parts {
+        let path: str = part.path
+        if part.pass is .Some(m) {
+            if src_path != "" {
+                let hdr = std.bytes.Bytes.new()
+                let need64 = needs_zip64(offset, m.comp_size, m.raw_size, written.len())
+                write_local_header(mut hdr, path, m.method.to_u64(), m.crc.to_u64(), m.comp_size, m.raw_size, need64)
+                std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+                offset = offset + hdr.len()
+                let sfd: std.os.Fd = std.sys.Fs.open(src_path, .Read)?
+                defer std.sys.Fs.close_quiet(move sfd)
+                let copied: u64 = zip_copy_entry_streaming(sfd, dst_fd, m, mut chunk)?
+                if copied != m.comp_size { fail .BadZip }
+                offset = offset + copied
+                written.push(WrittenMeta { path: path, method: m.method, crc: m.crc, comp_size: m.comp_size, raw_size: m.raw_size, local_off: offset - copied - hdr.len() })
+                touched = touched + 1
+            } else {
+                fail .BadZip
+            }
+        } else if part.pass_mem is .Some(m) {
+            let hdr3 = std.bytes.Bytes.new()
+            let need64_3 = needs_zip64(offset, m.comp_size, m.raw_size, written.len())
+            write_local_header(mut hdr3, path, m.method.to_u64(), m.crc.to_u64(), m.comp_size, m.raw_size, need64_3)
+            std.sys.Fs.write_all(dst_fd, hdr3.view_of())?
+            std.sys.Fs.write_all(dst_fd, part.bytes.view_of())?
+            written.push(WrittenMeta { path: path, method: m.method, crc: m.crc, comp_size: m.comp_size, raw_size: m.raw_size, local_off: offset })
+            offset = offset + hdr3.len() + part.bytes.len()
+        } else if part.file_path != "" {
+            let fsize: u64 = std.sys.Fs.stat(part.file_path.clone())?.len
+            let crc_state: u32 = 0
+            {
+                let fd1: std.os.Fd = std.sys.Fs.open(part.file_path.clone(), .Read)?
+                defer std.sys.Fs.close_quiet(move fd1)
+                let cchunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+                let done1: u64 = 0
+                while done1 < fsize {
+                    let want1: u64 = if fsize - done1 > 65536 { 65536 } else { fsize - done1 }
+                    cchunk.clear()
+                    let got1: u64 = std.sys.Fs.read_at(fd1, done1, want1, mut cchunk)?
+                    if got1 == 0 { break }
+                    crc_state = std.hash.crc32_from(crc_state, cchunk.view_of())
+                    done1 = done1 + got1
+                }
+            }
+            let hdr2 = std.bytes.Bytes.new()
+            let need64_2 = needs_zip64(offset, fsize, fsize, written.len())
+            write_local_header(mut hdr2, path, 0, crc_state.to_u64(), fsize, fsize, need64_2)
+            std.sys.Fs.write_all(dst_fd, hdr2.view_of())?
+            let hdr2_len: u64 = hdr2.len()
+            let fd2: std.os.Fd = std.sys.Fs.open(part.file_path.clone(), .Read)?
+            defer std.sys.Fs.close_quiet(move fd2)
+            let done2: u64 = 0
+            while done2 < fsize {
+                let want2: u64 = if fsize - done2 > 65536 { 65536 } else { fsize - done2 }
+                chunk.clear()
+                let got2: u64 = std.sys.Fs.read_at(fd2, done2, want2, mut chunk)?
+                if got2 == 0 { break }
+                std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+                done2 = done2 + got2
+            }
+            written.push(WrittenMeta { path: path, method: 0, crc: crc_state, comp_size: fsize, raw_size: fsize, local_off: offset })
+            offset = offset + hdr2_len + fsize
+        } else {
+            let raw_len: u64 = part.bytes.len()
+            let comp: Vec<u8> = Vec.new<u8>()
+            let method: u64 = 8
+            if part.stored {
+                method = 0
+                comp = part.bytes.view_of().to_vec()
+            } else {
+                std.compress.deflate.deflate_with_scratch_into(part.bytes.view_of(), mut scratch, mut comp)
+                if comp.len() >= raw_len {
+                    method = 0
+                    comp = part.bytes.view_of().to_vec()
+                }
+            }
+            let crc: u32 = std.hash.crc32(part.bytes.view_of())
+            let hdr = std.bytes.Bytes.new()
+            let need64 = needs_zip64(offset, comp.len(), raw_len, written.len())
+            write_local_header(mut hdr, path, method, crc.to_u64(), comp.len(), raw_len, need64)
+            std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+            std.sys.Fs.write_all(dst_fd, comp.view_of())?
+            written.push(WrittenMeta { path: path, method: method.to_u32(), crc: crc, comp_size: comp.len(), raw_size: raw_len, local_off: offset })
+            offset = offset + hdr.len() + comp.len()
+        }
+    }
+    let cd_off: u64 = offset
+    let cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    for w in written.view_of() {
+        let hdr = std.bytes.Bytes.new()
+        write_central_header(mut hdr, w.path, w.method, w.crc, w.comp_size, w.raw_size, w.local_off, needs_zip64(w.local_off, w.comp_size, w.raw_size, written.len()))
+        cd.push_bytes(hdr.view_of())
+    }
+    std.sys.Fs.write_all(dst_fd, cd.view_of())?
+    let need64_all = needs_zip64(cd_off, cd.len(), 0, written.len())
+    let endb: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_end(mut endb, written.len(), cd_off, cd.len(), need64_all)
+    std.sys.Fs.write_all(dst_fd, endb.view_of())?
+    let total: u64 = cd_off + cd.len() + endb.len()
+    std.sys.Fs.rename(tmp_path, out_path)?
+    let _ = touched
+    total
+}
+
+// ---- Presentation streaming open/save (file-backed, bounded RSS) ----
+
+/// Open a deck reading only the ZIP central directory up front: media parts
+/// stay on disk (raw passthrough on save), only small XML parts are loaded.
+pub fn Presentation.open_streaming(path: str) -> Presentation needs { std.sys.Fs } fails { PptxError } {
+    let metas: Vec<ZipEntryMeta> = try { zip_central_from_file(path.clone())? } catch { _ => fail PptxError.InvalidPart { uri: path.clone(), reason: "streaming zip central directory read failed".clone() } }
+    let arch: zip.Archive = zip.Archive.new()
+    let stream_media: Map<str, ZipEntryMeta> = Map.new<str, ZipEntryMeta>()
+    for m in metas.view_of() {
+        let is_media: bool = m.path.starts_with("ppt/media/") || m.path.starts_with("ppt/embeddings/")
+        if is_media {
+            stream_media.insert(m.path.clone(), m.clone())
+        } else {
+            let bytes: Vec<u8> = try { zip_read_entry_from_file(path.clone(), m.clone())? } catch { _ => fail PptxError.InvalidPart { uri: m.path.clone(), reason: "streaming part read failed".clone() } }
+            let method: zip.Method = if m.method == 0u32 { zip.Method.Stored } else { zip.Method.Deflated }
+            match try { opc_put(mut arch, m.path.clone(), bytes.view_of(), method)?; true } catch { _ => false } {
+                true => {}
+                false => fail PptxError.InvalidPart { uri: m.path.clone(), reason: "streaming part store failed".clone() },
+            }
+        }
+    }
+    prs_assemble(move arch, path.clone(), stream_media)?
+}
+
+/// Save without a whole-archive output buffer: archive entries stream from
+/// memory (already compressed, written verbatim), streaming media entries
+/// copy raw from the source file in 64 KiB chunks.
+pub fn Presentation.save_streaming(mut prs: Presentation, path: str) -> () needs { std.sys.Fs } fails { PptxError } {
+    flush(mut prs)?
+    let parts: Vec<OutPart> = Vec.new<OutPart>()
+    let in_archive: Map<str, bool> = Map.new<str, bool>()
+    for e in zip.Archive.entries(prs.archive) {
+        in_archive.insert(e.path.clone(), true)
+        let method_u: u32 = match e.method {
+            zip.Method.Stored => 0u32,
+            zip.Method.Deflated => 8u32,
+        }
+        let meta: ZipEntryMeta = ZipEntryMeta { path: e.path.clone(), method: method_u, crc: e.crc32, comp_size: e.raw_compressed.len(), raw_size: e.uncompressed_size, local_off: 0u64, data_off: 0u64 }
+        parts.push(OutPart { path: e.path.clone(), bytes: e.raw_compressed.view_of().to_vec(), stored: method_u == 0u32, pass: .None, pass_mem: .Some(meta) })
+    }
+    let media_keys: Vec<str> = prs.stream_media.keys_view().to_vec()
+    for k in media_keys.view_of() {
+        if in_archive.lookup(k.clone()) is .None {
+            let m = prs.stream_media.lookup(k.clone()) ?? ZipEntryMeta { path: k.clone(), method: 0u32, crc: 0u32, comp_size: 0u64, raw_size: 0u64, local_off: 0u64, data_off: 0u64 }
+            parts.push(OutPart { path: k.clone(), bytes: Vec.new<u8>(), stored: m.method == 0u32, pass: .Some(m), pass_mem: .None })
+        }
+    }
+    let sorted: Vec<OutPart> = sort_zip_parts(parts)
+    match try { zip_write_file(path.clone(), prs.stream_path.clone(), sorted)?; true } catch { _ => false } {
+        true => {}
+        false => fail PptxError.InvalidPart { uri: path.clone(), reason: "streaming save failed".clone() },
+    }
+}
+
+priv fn sort_zip_parts(move parts: Vec<OutPart>) -> Vec<OutPart> {
+    // Deterministic order: by path with trailing-number awareness via
+    // (prefix rank, number, path) keys; parts are moved once, never cloned.
+    let n: u64 = parts.len()
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    let ranks: Vec<u64> = Vec.with_capacity(n)
+    let nums: Vec<u64> = Vec.with_capacity(n)
+    let paths: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        ranks.push(zip_rank(parts[i].path.clone()))
+        nums.push(trailing_num_zs(parts[i].path.clone()))
+        paths.push(parts[i].path.clone())
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < n {
+        let j: u64 = a
+        while j > 0u64 {
+            let x: u64 = idxs[j]
+            let y: u64 = idxs[j - 1u64]
+            let less: bool = if ranks[x] != ranks[y] {
+                ranks[x] < ranks[y]
+            } else if nums[x] != nums[y] {
+                nums[x] < nums[y]
+            } else {
+                paths[x] < paths[y]
+            }
+            if less {
+                idxs[j] = y
+                idxs[j - 1u64] = x
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        a += 1u64
+    }
+    let out: Vec<OutPart> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        let src: u64 = idxs[k]
+        let dummy: OutPart = OutPart { path: "".clone(), bytes: Vec.new<u8>(), stored: true, pass: .None }
+        let moved: OutPart = std.mem.replace(mut parts[src], dummy)
+        out.push(moved)
+        k += 1u64
+    }
+    out
+}
+
+priv fn zip_rank(path: str) -> u64 {
+    if path == "[Content_Types].xml" { return 0u64 }
+    if path == "_rels/.rels" { return 10u64 }
+    if path == "docProps/app.xml" { return 20u64 }
+    if path == "docProps/core.xml" { return 30u64 }
+    if path == "ppt/presentation.xml" { return 40u64 }
+    if path.starts_with("ppt/_rels/") { return 50u64 }
+    if path.starts_with("ppt/slideMasters/") { return 100u64 }
+    if path.starts_with("ppt/slideLayouts/") { return 110u64 }
+    if path.starts_with("ppt/notesMasters/") { return 120u64 }
+    if path.starts_with("ppt/slides/") { return 130u64 }
+    if path.starts_with("ppt/notesSlides/") { return 140u64 }
+    if path.starts_with("ppt/charts/") { return 150u64 }
+    if path.starts_with("ppt/embeddings/") { return 155u64 }
+    if path.starts_with("ppt/media/") { return 160u64 }
+    200u64
+}
+
+priv fn trailing_num_zs(path: str) -> u64 {
+    let base: str = part_file(path.clone())
+    let end: u64 = base.len()
+    let i: u64 = 0u64
+    while i < base.len() {
+        if base.byte(i) == 46u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 {
+        let b: u8 = base.byte(start - 1u64)
+        if b >= 48u8 && b <= 57u8 {
+            start -= 1u64
+        } else {
+            break
+        }
+    }
+    if start == end {
+        return 0u64
+    }
+    parse_u64_or(base[start..end].clone(), 0u64)
+}

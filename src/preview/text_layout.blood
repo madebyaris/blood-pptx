@@ -103,16 +103,31 @@ priv fn measure_text(face: text.font.Face, s: str, size_px: f64) -> f64 {
 }
 
 priv fn fit_prefix_len(face: text.font.Face, s: str, size_px: f64, max_w: f64) -> u64 {
+    // Incremental version of repeated measure_text(prefix): same result
+    // (first prefix exceeding max_w stops, minimum 1 char), single pass.
+    let upem = text.font.Face.metrics(face).units_per_em.to_f64()
+    if upem <= 0.0 {
+        return 1u64
+    }
+    let scale = size_px / upem
     let cps = cp_list(s.clone())
-    let n: u64 = 0u64
-    while n < cps.len() {
-        let cand = str_from_cps(cps.slice(0u64, n + 1u64).view_of())
-        if n > 0u64 && measure_text(face, cand.clone(), size_px) > max_w {
+    let total: f64 = 0.0
+    let prev: Option<text.font.GlyphId> = .None
+    let count: u64 = 0u64
+    for cp in cps {
+        let gid = glyph_of(face, cp)
+        match prev {
+            .Some(p) => total += face.kern_advance(p, gid).to_f64() * scale,
+            .None => {}
+        }
+        total += face.advance_width(gid).to_f64() * scale
+        prev = .Some(gid)
+        if count > 0u64 && total > max_w {
             break
         }
-        n += 1u64
+        count += 1u64
     }
-    if n == 0u64 { 1u64 } else { n }
+    if count == 0u64 { 1u64 } else { count }
 }
 
 priv fn width_so_far(face: text.font.Face, s: str, count: u64, size_px: f64) -> f64 {
@@ -130,27 +145,25 @@ priv enum WordTok {
 priv fn tokenize_paragraph(para: blood_pptx.Paragraph) -> Vec<WordTok> {
     let toks: Vec<WordTok> = Vec.new<WordTok>()
     for r in para.runs {
-        let word: str = ""
+        let word_b: std.bytes.Bytes = std.bytes.Bytes.new()
         for c in r.text.chars() {
             let u: u32 = c
             if u == 10u32 {
-                if !word.is_empty() {
-                    toks.push(.Word { text: word.clone(), font: r.font.clone() })
-                    word = ""
+                if word_b.len() > 0u64 {
+                    toks.push(.Word { text: std.text.from_utf8_lossy(word_b.view_of()), font: r.font.clone() })
+                    word_b.clear()
                 }
                 toks.push(.Break)
             } else if u == 32u32 {
-                word.push(" ")
-                toks.push(.Word { text: word.clone(), font: r.font.clone() })
-                word = ""
+                word_b.push_byte(32u8)
+                toks.push(.Word { text: std.text.from_utf8_lossy(word_b.view_of()), font: r.font.clone() })
+                word_b.clear()
             } else {
-                let b = std.bytes.Bytes.new()
-                push_cp(mut b, u)
-                word.push(std.text.from_utf8_lossy(b.view_of()))
+                push_cp(mut word_b, u)
             }
         }
-        if !word.is_empty() {
-            toks.push(.Word { text: word.clone(), font: r.font.clone() })
+        if word_b.len() > 0u64 {
+            toks.push(.Word { text: std.text.from_utf8_lossy(word_b.view_of()), font: r.font.clone() })
         }
     }
     toks

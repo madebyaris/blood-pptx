@@ -200,7 +200,7 @@ priv fn run_edit1(args: [str], save_it: bool) -> u8 needs { std.sys.Fs, std.sys.
         std.sys.Stdio.eprintln("usage: bppt edit1 <deck.pptx> <new-text> -o <out.pptx>")
         return 2u8
     }
-    let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.open(input.clone())? } catch {
+    let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.open_streaming(input.clone())? } catch {
         _ => {
             std.sys.Stdio.eprintln("bppt: cannot open '$input'")
             return 1u8

@@ -35,6 +35,8 @@ pub struct Presentation {
     priv ct_overrides: Map<str, bool>
     priv ct_defaults: Map<str, bool>
     priv ct_ready: bool
+    priv stream_path: str
+    priv stream_media: Map<str, ZipEntryMeta>
 }
 
 pub struct SlideMaster {
@@ -66,7 +68,7 @@ priv fn compute_part_counters(archive: zip.Archive) -> (u64, u64, u64, u64) {
     let media_n: u64 = 0u64
     let chart_n: u64 = 0u64
     let notes_n: u64 = 0u64
-    for e in opc_entries(archive) {
+    for e in zip.Archive.entries(archive) {
         let path = e.path.clone()
         if path.starts_with("ppt/slides/slide") {
             let n = digits_of(part_file(path.clone()))
@@ -87,7 +89,7 @@ priv fn compute_part_counters(archive: zip.Archive) -> (u64, u64, u64, u64) {
 
 priv fn build_media_dedup(archive: zip.Archive) -> Map<u64, str> {
     let map: Map<u64, str> = Map.new<u64, str>()
-    for e in opc_entries(archive) {
+    for e in zip.Archive.entries(archive) {
         if e.path.starts_with("ppt/media/") {
             let key: u64 = (e.crc32.to_u64() << 32u64) | (e.uncompressed_size & 0xFFFFFFFFu64)
             map.insert(key, e.path.clone())
@@ -139,7 +141,9 @@ pub fn Presentation.new() -> Presentation {
         tpl_slide_cache: .None,
         ct_overrides: Map.new<str, bool>(),
         ct_defaults: Map.new<str, bool>(),
-        ct_ready: false
+        ct_ready: false,
+        stream_path: "".clone(),
+        stream_media: Map.new<str, ZipEntryMeta>()
     }
 }
 
@@ -151,6 +155,11 @@ pub fn Presentation.new_with_size(w: Emu, h: Emu) -> Presentation {
 
 pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } {
     let arch = try { zip.Archive.from_bytes_with(bytes, zip_options_big())? } catch { e => fail PptxError.Zip { err: e } }
+    let empty_media: Map<str, ZipEntryMeta> = Map.new<str, ZipEntryMeta>()
+    prs_assemble(move arch, "".clone(), empty_media)?
+}
+
+pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<str, ZipEntryMeta>) -> Presentation fails { PptxError } {
     let root_rels = opc_load_rels(arch, "")?
     let pres_uri: str = "ppt/presentation.xml"
     match rel_find_by_type(root_rels.view_of(), REL_OFFICE_DOCUMENT) {
@@ -173,7 +182,7 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
     }
     let pres_rels = opc_load_rels(arch, pres_uri.clone())?
     let present: Map<str, bool> = Map.new<str, bool>()
-    for e in opc_entries(arch) {
+    for e in zip.Archive.entries(arch) {
         let key: str = if e.path.starts_with("/") { std.text.ascii_lower_str(e.path[1..].clone()) } else { std.text.ascii_lower_str(e.path.clone()) }
         present.insert(key, true)
     }
@@ -211,8 +220,18 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
         }
         .None => {}
     }
-    let (c_slide, c_media, c_chart, c_notes) = compute_part_counters(arch)
+    let (c_slide, c_media0, c_chart, c_notes) = compute_part_counters(arch)
     let dedup = build_media_dedup(arch)
+    let c_media: u64 = c_media0
+    for k in stream_media.keys_view() {
+        let m = stream_media.lookup(k.clone()) ?? ZipEntryMeta { path: k.clone(), method: 0u32, crc: 0u32, comp_size: 0u64, raw_size: 0u64, local_off: 0u64, data_off: 0u64 }
+        let key: u64 = ((m.crc.to_u64() << 32u64) | (m.raw_size & 0xFFFFFFFFu64))
+        dedup.insert(key, m.path.clone())
+        let n = digits_of(part_file(m.path.clone()))
+        if n + 1u64 > c_media {
+            c_media = n + 1u64
+        }
+    }
     Presentation {
         archive: arch,
         pres_doc,
@@ -236,7 +255,9 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
         tpl_slide_cache: .None,
         ct_overrides: Map.new<str, bool>(),
         ct_defaults: Map.new<str, bool>(),
-        ct_ready: false
+        ct_ready: false,
+        stream_path: stream_path.clone(),
+        stream_media: stream_media.clone()
     }
 }
 
@@ -298,6 +319,10 @@ pub fn Presentation.to_bytes(mut prs: Presentation) -> Vec<u8> fails { PptxError
 }
 
 pub fn Presentation.save(mut prs: Presentation, path: str) -> () needs { std.sys.Fs } fails { PptxError } {
+    if prs.stream_path != "" {
+        prs.save_streaming(path.clone())?
+        return
+    }
     let bytes = prs.to_bytes()?
     try { std.sys.Fs.write(path.clone(), bytes)? } catch { e => fail PptxError.Io { err: e } }
 }
