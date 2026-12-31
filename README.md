@@ -209,6 +209,29 @@ against python-pptx at ~500 MB and Apache POI at ~1.3–2.5 GB:
 | File-backed media (create) | mem_budget create 527454.9 ms (832.7 MB) | 3184.3 ms (19.4 MB) |
 | Slide-only preview load | mem_budget preview_1 FAIL (811 MB in round-1 interim) | 52.9 ms (19.8 MB) |
 
+### Arena edit path (replace_text_all + edit ops)
+
+The value-DOM edit path was replaced by the per-part arena DOM (plan:
+`docs/PLAN-arena.md`). Before/after on this VM (`bench/results/arena-baseline.*`
+vs `arena-v0.2.*`, median ms / peak RSS MB; `bppt replace-text` also switched to
+`open_streaming`, which is what brings the memory-budget deck from 826 MB to
+19 MB — its media parts stay disk-backed):
+
+| Deck / op | Before | After |
+|---|---|---|
+| text_heavy_100 edit_one_run | 5.64 / 19.4 | 2.86 / 19.3 |
+| text_heavy_100 save | 8.12 / 19.4 | 4.93 / 19.3 |
+| text_heavy_100 replace_text_all | 241.20 / 24.6 | 31.67 / 19.3 |
+| std_1000 replace_text_all | 154.85 / 24.6 | 59.50 / 19.3 |
+| mem_budget_1000x400mb replace_text_all | 1445.91 / 826.3 | 549.81 / 19.3 |
+
+Allocations (`blood profile --alloc`): text_heavy_100 replace_text_all
+3.12M allocs / 471.2 MiB / 2.77M buffer copies → 191K / 33.4 MiB / 32;
+std_1000 replace 2.11M / 347.9 MiB → 300K / 53.8 MiB. Remaining edit allocs are
+mostly per-slide zip inflate/deflate and the read-side `parse_shape` value-DOM
+conversion in `Slide.shapes` (arena-native readers are future work). Details:
+[`bench/results/arena.md`](bench/results/arena.md).
+
 ### Method
 
 - Machine: Intel(R) Xeon(R) Processor, 4 cores, 16 GB RAM, Linux
@@ -229,6 +252,7 @@ against python-pptx at ~500 MB and Apache POI at ~1.3–2.5 GB:
   (no notes/embeddings). Media create is N/A (base64 embedding parity).
 - python-pptx has no preview renderer (preview cells N/A).
 - Preview fidelity limits: see [Preview support & gaps](#preview-support--gaps).
-- The edit path still uses the clone-heavy value DOM (the arena DOM is
-  deferred); the direct writer bypasses it for spec/create flows only.
+- The edit path uses the per-part arena DOM (`src/xml_arena.blood`); the
+  clone-heavy value DOM remains only for builder helpers, read parsers,
+  notes and layout/master fallbacks (see `docs/MEMORY.md`).
 - Numbers are from one Linux VM; treat cross-machine comparisons as indicative.
