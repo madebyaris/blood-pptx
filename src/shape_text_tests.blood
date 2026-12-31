@@ -1,0 +1,90 @@
+namespace blood_pptx
+
+priv fn test_rect(l: i64, t: i64, w: i64, h: i64) -> Rect {
+    Rect { left: Emu { raw: l }, top: Emu { raw: t }, width: Emu { raw: w }, height: Emu { raw: h }, rotation_deg: 0.0 }
+}
+
+test "textbox and text styles" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let id = slide.add_textbox(mut prs, test_rect(91440, 45720, 3657600, 914400))?
+    let tf = TextFrame.plain("Styled")
+    tf.paragraphs[0].runs[0].font.bold = .Some(true)
+    tf.paragraphs[0].runs[0].font.size_pt = .Some(28.0)
+    tf.paragraphs[0].runs[0].font.color = .Some(RgbColor { r: 255, g: 0, b: 0 })
+    tf.paragraphs[0].alignment = .Some(Alignment.Center)
+    slide.set_shape_text(mut prs, id.to_u32(), tf.clone())?
+    let shapes = slide.shapes(prs)?
+    assert shapes.len() == 1u64
+    match shapes[0] {
+        .TextBox { text, .. } => {
+            assert text.text() == "Styled"
+            assert text.paragraphs[0].runs[0].font.bold == .Some(true)
+            assert text.paragraphs[0].runs[0].font.size_pt == .Some(28.0)
+            assert text.paragraphs[0].alignment == .Some(Alignment.Center)
+        }
+        _ => assert false
+    }
+    let read_back = slide.shape_text(prs, id.to_u32())?
+    assert (read_back ?? empty_text_frame()).text() == "Styled"
+}
+
+test "autoshape fill line rect connector" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    let id = slide.add_autoshape(mut prs, PresetGeometry.Ellipse, test_rect(0, 0, 1828800, 914400))?
+    slide.set_shape_fill(mut prs, id.to_u32(), Fill.Solid { color: RgbColor { r: 0, g: 128, b: 255 }, alpha: 255u8 })?
+    slide.set_shape_line(mut prs, id.to_u32(), LineStyle { color: .Some(RgbColor { r: 0, g: 0, b: 0 }), width: Emu.from_pt(1.5), dashed: true })?
+    slide.set_shape_rect(mut prs, id.to_u32(), test_rect(100000, 200000, 3000000, 1000000))?
+    let cid = slide.add_connector(mut prs, ConnectorKind.Straight, test_rect(0, 1000000, 2000000, 0))?
+    let shapes = slide.shapes(prs)?
+    assert shapes.len() == 2u64
+    match shapes[0] {
+        .AutoShape { preset, fill, line, rect, .. } => {
+            assert preset == PresetGeometry.Ellipse
+            assert fill == Fill.Solid { color: RgbColor { r: 0, g: 128, b: 255 }, alpha: 255u8 }
+            assert line.dashed
+            assert line.width == Emu.from_pt(1.5)
+            assert rect.left.raw == 100000
+            assert rect.width.raw == 3000000
+        }
+        _ => assert false
+    }
+    match shapes[1] {
+        .Connector { id: cid2, .. } => assert cid2.to_u64() == cid,
+        _ => assert false
+    }
+    assert slide.remove_shape(mut prs, id.to_u32())?
+    assert slide.shapes(prs)?.len() == 1u64
+    assert !slide.remove_shape(mut prs, id.to_u32())?
+}
+
+test "background color roundtrip" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    slide.set_background_color(mut prs, RgbColor { r: 16, g: 32, b: 48 })?
+    let got = slide.background_color(prs)?
+    assert (got ?? RgbColor { r: 0, g: 0, b: 0 }).r == 16u8
+    assert (got ?? RgbColor { r: 0, g: 0, b: 0 }).b == 48u8
+    let back = Presentation.from_bytes(prs.to_bytes().view_of())?
+    let back_slide = back.slide(0u64)?
+    let got2 = back_slide.background_color(back)?
+    assert (got2 ?? RgbColor { r: 0, g: 0, b: 0 }).g == 32u8
+}
+
+test "notes roundtrip" {
+    let prs = Presentation.new()
+    prs.add_slide(0u64)?
+    let slide = prs.slide(0u64)?
+    assert slide.notes_text(prs)?.is_none()
+    slide.set_notes_text(mut prs, "First note")?
+    assert (slide.notes_text(prs)? ?? "") == "First note"
+    slide.set_notes_text(mut prs, "Replaced note")?
+    assert (slide.notes_text(prs)? ?? "") == "Replaced note"
+    let back = Presentation.from_bytes(prs.to_bytes().view_of())?
+    let back_slide = back.slide(0u64)?
+    assert (back_slide.notes_text(back)? ?? "") == "Replaced note"
+}

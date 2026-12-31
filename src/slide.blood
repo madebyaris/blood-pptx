@@ -1,0 +1,670 @@
+namespace blood_pptx
+
+/// Handle to one slide of a `Presentation` (0-based index).
+@derive(Copy, Eq, Show)
+pub struct Slide {
+    pub index: u64
+}
+
+priv fn slide_uri(prs: Presentation, index: u64) -> str fails { PptxError } {
+    if index >= prs.slides.len() {
+        fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
+    }
+    prs.slides[index].uri.clone()
+}
+
+priv fn slide_doc(prs: Presentation, index: u64) -> XmlDoc fails { PptxError } {
+    if index >= prs.slides.len() {
+        fail PptxError.IndexOutOfRange { kind: "slide", index, len: prs.slides.len() }
+    }
+    prs.slides[index].doc.clone()
+}
+
+priv fn commit_slide(mut prs: Presentation, index: u64, doc: XmlDoc) {
+    prs.slides[index].doc = doc.clone()
+    prs.slides[index].dirty = true
+}
+
+priv fn grp_header_elems() -> (XmlElem, XmlElem) {
+    let nv = XmlElem.new("p:nvGrpSpPr")
+    let cnv = XmlElem.new("p:cNvPr")
+    cnv.set_attr("id", "1")
+    cnv.set_attr("name", "")
+    nv.append_elem(cnv)
+    nv.append_elem(XmlElem.new("p:cNvGrpSpPr"))
+    nv.append_elem(XmlElem.new("p:nvPr"))
+    let grp = XmlElem.new("p:grpSpPr")
+    let xfrm = XmlElem.new("a:xfrm")
+    let off = XmlElem.new("a:off")
+    off.set_attr("x", "0")
+    off.set_attr("y", "0")
+    xfrm.append_elem(off)
+    let ext = XmlElem.new("a:ext")
+    ext.set_attr("cx", "0")
+    ext.set_attr("cy", "0")
+    xfrm.append_elem(ext)
+    let choff = XmlElem.new("a:chOff")
+    choff.set_attr("x", "0")
+    choff.set_attr("y", "0")
+    xfrm.append_elem(choff)
+    let chext = XmlElem.new("a:chExt")
+    chext.set_attr("cx", "0")
+    chext.set_attr("cy", "0")
+    xfrm.append_elem(chext)
+    grp.append_elem(xfrm)
+    (nv, grp)
+}
+
+pub fn slide_sp_tree(doc: XmlDoc) -> XmlElem {
+    match doc.root.find("cSld") {
+        .Some(cs) => match cs.find("spTree") {
+            .Some(t) => t,
+            .None => {
+                let (nv, grp) = grp_header_elems()
+                let tree = XmlElem.new("p:spTree")
+                tree.append_elem(nv)
+                tree.append_elem(grp)
+                tree
+            }
+        }
+        .None => {
+            let (nv, grp) = grp_header_elems()
+            let tree = XmlElem.new("p:spTree")
+            tree.append_elem(nv)
+            tree.append_elem(grp)
+            tree
+        }
+    }
+}
+
+pub fn with_slide_sp_tree(doc: XmlDoc, tree: XmlElem) -> XmlDoc {
+    let cs = match doc.root.find("cSld") {
+        .Some(c) => c.with_child_replaced("spTree", tree.clone()),
+        .None => {
+            let c = XmlElem.new("p:cSld")
+            c.append_elem(tree.clone())
+            c
+        }
+    }
+    let root = doc.root.with_child_replaced("cSld", cs.clone())
+    XmlDoc { root: move root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+}
+
+priv fn append_shape_to_tree(tree: XmlElem, shape: XmlElem) -> XmlElem {
+    tree.with_child_appended(shape.clone())
+}
+
+@derive(Copy, Eq)
+priv enum ShapeEdit {
+    SetText
+    SetFill
+    SetLine
+    SetRect
+    Remove
+}
+
+priv fn edit_shape_in_elem(e: XmlElem, sid: u32, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> Option<XmlElem> {
+    let local = qn_local(e.name.clone())
+    if is_shape_elem(e.clone()) {
+        let (id, _name) = shape_id_name(e.clone())
+        if id == sid {
+            if edit is .Remove {
+                return .None
+            }
+            if local == "grpSp" {
+                return .Some(e.clone())
+            }
+            return .Some(apply_edit(e.clone(), edit, tf.clone(), fill, line, rect))
+        }
+    }
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                match edit_shape_in_elem(c.clone(), sid, edit, tf.clone(), fill, line, rect.clone()) {
+                    .Some(new_c) => out.children.push(.Element(new_c)),
+                    .None => {}
+                }
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    .Some(out)
+}
+
+priv fn apply_edit(e: XmlElem, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> XmlElem {
+    match edit {
+        .SetText => {
+            let local = qn_local(e.name.clone())
+            if local != "sp" {
+                return e.clone()
+            }
+            let tx = build_txbody(tf.clone())
+            if e.find("txBody").is_some() {
+                e.with_child_replaced("txBody", tx)
+            } else {
+                e.with_child_appended(tx)
+            }
+        }
+        .SetFill => {
+            match e.find("spPr") {
+                .Some(sp_pr) => {
+                    let cleaned = sp_pr.with_children_removed(["solidFill", "noFill", "gradFill", "blipFill", "pattFill", "grpFill"])
+                    let new_pr = match build_fill(fill) {
+                        .Some(f) => cleaned.with_child_inserted_after("prstGeom", f),
+                        .None => cleaned
+                    }
+                    e.with_child_replaced("spPr", new_pr)
+                }
+                .None => e.clone()
+            }
+        }
+        .SetLine => {
+            match e.find("spPr") {
+                .Some(sp_pr) => {
+                    let cleaned = sp_pr.with_children_removed(["ln"])
+                    let new_pr = match build_line(line) {
+                        .Some(l) => cleaned.with_child_appended(l),
+                        .None => cleaned
+                    }
+                    e.with_child_replaced("spPr", new_pr)
+                }
+                .None => e.clone()
+            }
+        }
+        .SetRect => {
+            let local = qn_local(e.name.clone())
+            if local == "graphicFrame" {
+                let old_xfrm_name = match e.find("xfrm") {
+                    .Some(x) => x.name.clone(),
+                    .None => "p:xfrm"
+                }
+                let xf = build_xfrm(rect.clone(), false, false)
+                xf.name = old_xfrm_name
+                if e.find("xfrm").is_some() {
+                    e.with_child_replaced("xfrm", xf)
+                } else {
+                    e.with_child_inserted_after("nvGraphicFramePr", xf)
+                }
+            } else {
+                match e.find("spPr") {
+                    .Some(sp_pr) => {
+                        let xf = build_xfrm(rect.clone(), false, false)
+                        let new_pr = if sp_pr.find("xfrm").is_some() {
+                            sp_pr.with_child_replaced("xfrm", xf)
+                        } else {
+                            sp_pr.with_child_inserted_before("prstGeom", xf)
+                        }
+                        e.with_child_replaced("spPr", new_pr)
+                    }
+                    .None => e.clone()
+                }
+            }
+        }
+        .Remove => e.clone()
+    }
+}
+
+priv fn do_edit(slide: Slide, mut prs: Presentation, sid: u32, edit: ShapeEdit, tf: TextFrame, fill: Fill, line: LineStyle, rect: Rect) -> bool fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    if find_shape_elem(tree.clone(), sid).is_none() {
+        return false
+    }
+    match edit_shape_in_elem(tree.clone(), sid, edit, tf.clone(), fill, line, rect.clone()) {
+        .Some(new_tree) => {
+            commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), new_tree))
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn no_rect() -> Rect {
+    Rect { left: Emu { raw: 0 }, top: Emu { raw: 0 }, width: Emu { raw: 0 }, height: Emu { raw: 0 }, rotation_deg: 0.0 }
+}
+
+pub fn Slide.shapes(slide: Slide, prs: Presentation) -> Vec<Shape> fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let uri = slide_uri(prs, slide.index)?
+    let rels = opc_load_rels(prs.archive, uri.clone())?
+    let tree = slide_sp_tree(doc.clone())
+    let out: Vec<Shape> = Vec.new<Shape>()
+    for chr in tree.children {
+        match chr {
+            .Element(c) => {
+                if is_shape_elem(c.clone()) {
+                    out.push(parse_shape(c.clone(), rels.view_of(), uri.clone(), prs.archive)?)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn Slide.add_textbox(slide: Slide, mut prs: Presentation, rect: Rect) -> u64 fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let shape = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect.clone(), Fill.None, LineStyle {}, empty_text_frame())
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.add_autoshape(slide: Slide, mut prs: Presentation, preset: PresetGeometry, rect: Rect) -> u64 fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let shape = build_autoshape(sid, default_shape_name("Shape", sid), preset.clone(), rect.clone(), Fill.Inherited, LineStyle {}, empty_text_frame())
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.add_connector(slide: Slide, mut prs: Presentation, kind: ConnectorKind, rect: Rect) -> u64 fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let shape = build_connector_shape(sid, default_shape_name("Connector", sid), kind.clone(), rect.clone(), LineStyle { color: .Some(RgbColor { r: 0, g: 0, b: 0 }), width: Emu { raw: 12_700 }, dashed: false })
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.add_picture(slide: Slide, mut prs: Presentation, img: [u8], rect_in: Rect) -> u64 fails { PptxError } {
+    let uri = slide_uri(prs, slide.index)?
+    let rect = rect_in.clone()
+    if rect.width.raw == 0 || rect.height.raw == 0 {
+        match image_native_size(img)? {
+            .Some((w, h)) => {
+                if rect.width.raw == 0 {
+                    rect.width = w
+                }
+                if rect.height.raw == 0 {
+                    rect.height = h
+                }
+            }
+            .None => {}
+        }
+    }
+    let (media_uri, _mime) = embed_image(mut prs.archive, img)?
+    let rels = opc_load_rels(prs.archive, uri.clone())?
+    let rid = rels_add(mut rels, REL_IMAGE, relative_target(uri.clone(), media_uri.clone()))
+    opc_save_rels(mut prs.archive, uri.clone(), rels.view_of())?
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let shape = build_picture_shape(sid, "Picture $sid", rect.clone(), rid.clone(), .None)
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.add_table(slide: Slide, mut prs: Presentation, rows: u64, cols: u64, rect: Rect) -> u64 fails { PptxError } {
+    if rows == 0u64 || cols == 0u64 {
+        fail PptxError.InvalidArgument { message: "table needs at least one row and column" }
+    }
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let tbl = empty_table(rows, cols, rect.clone())
+    let shape = build_graphic_frame(sid, "Table $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/table", build_table(tbl))
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.add_chart(slide: Slide, mut prs: Presentation, kind: ChartKind, data: CategoryChartData, rect: Rect) -> u64 fails { PptxError } {
+    let uri = slide_uri(prs, slide.index)?
+    let n = max_part_number(prs.archive, "ppt/charts/chart", ".xml") + 1u64
+    let chart_uri = "ppt/charts/chart$n.xml"
+    let emb_uri = "ppt/embeddings/Microsoft_Excel_Worksheet$n.xlsx"
+    let chart = Chart { kind: kind.clone(), title: .None, data: data.clone(), workbook_uri: .Some(emb_uri.clone()) }
+    opc_put(mut prs.archive, chart_uri.clone(), chart.to_doc().to_bytes().view_of(), zip.Method.Deflated)?
+    opc_ensure_override(mut prs.archive, chart_uri.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")?
+    let xlsx = build_embedded_xlsx(data.clone())
+    opc_put(mut prs.archive, emb_uri.clone(), xlsx.view_of(), zip.Method.Deflated)?
+    opc_ensure_override(mut prs.archive, emb_uri.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")?
+    let crels: Vec<Rel> = Vec.new<Rel>()
+    let _crid = rels_add(mut crels, REL_PACKAGE, relative_target(chart_uri.clone(), emb_uri.clone()))
+    opc_save_rels(mut prs.archive, chart_uri.clone(), crels.view_of())?
+    let rels = opc_load_rels(prs.archive, uri.clone())?
+    let rid = rels_add(mut rels, REL_CHART, relative_target(uri.clone(), chart_uri.clone()))
+    opc_save_rels(mut prs.archive, uri.clone(), rels.view_of())?
+    let chart_elem = XmlElem.new("c:chart")
+    chart_elem.set_attr("xmlns:c", "http://schemas.openxmlformats.org/drawingml/2006/chart")
+    chart_elem.set_attr("r:id", rid.clone())
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    let sid = next_shape_id(tree.clone())
+    let shape = build_graphic_frame(sid, "Chart $sid", rect.clone(), "http://schemas.openxmlformats.org/drawingml/2006/chart", chart_elem)
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), append_shape_to_tree(tree.clone(), shape)))
+    sid.to_u64()
+}
+
+pub fn Slide.set_shape_text(slide: Slide, mut prs: Presentation, shape_id: u32, tf: TextFrame) -> () fails { PptxError } {
+    let _ = do_edit(slide, mut prs, shape_id, ShapeEdit.SetText, tf.clone(), Fill.Inherited, LineStyle {}, no_rect())?
+}
+
+pub fn Slide.set_shape_fill(slide: Slide, mut prs: Presentation, shape_id: u32, fill: Fill) -> () fails { PptxError } {
+    let _ = do_edit(slide, mut prs, shape_id, ShapeEdit.SetFill, empty_text_frame(), fill.clone(), LineStyle {}, no_rect())?
+}
+
+pub fn Slide.set_shape_line(slide: Slide, mut prs: Presentation, shape_id: u32, line: LineStyle) -> () fails { PptxError } {
+    let _ = do_edit(slide, mut prs, shape_id, ShapeEdit.SetLine, empty_text_frame(), Fill.Inherited, line.clone(), no_rect())?
+}
+
+pub fn Slide.set_shape_rect(slide: Slide, mut prs: Presentation, shape_id: u32, rect: Rect) -> () fails { PptxError } {
+    let _ = do_edit(slide, mut prs, shape_id, ShapeEdit.SetRect, empty_text_frame(), Fill.Inherited, LineStyle {}, rect.clone())?
+}
+
+pub fn Slide.remove_shape(slide: Slide, mut prs: Presentation, shape_id: u32) -> bool fails { PptxError } {
+    do_edit(slide, mut prs, shape_id, ShapeEdit.Remove, empty_text_frame(), Fill.Inherited, LineStyle {}, no_rect())?
+}
+
+priv fn find_shape_elem(e: XmlElem, sid: u32) -> Option<XmlElem> {
+    if is_shape_elem(e.clone()) {
+        let (id, _n) = shape_id_name(e.clone())
+        if id == sid {
+            return .Some(e.clone())
+        }
+    }
+    for chr in e.children {
+        match chr {
+            .Element(c) => match find_shape_elem(c.clone(), sid) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn Slide.shape_text(slide: Slide, prs: Presentation, shape_id: u32) -> Option<TextFrame> fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    match find_shape_elem(tree.clone(), shape_id) {
+        .Some(e) => match e.find("txBody") {
+            .Some(tx) => .Some(parse_txbody(tx.clone())),
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn bg_color_in(doc: XmlDoc) -> Option<RgbColor> {
+    match doc.root.find("cSld") {
+        .Some(cs) => match cs.find("bg") {
+            .Some(bg) => {
+                for chr in bg.children {
+                    match chr {
+                        .Element(c) => {
+                            if c.named("solidFill") {
+                                match solid_fill_color(c.clone()) {
+                                    .Some((col, _a)) => return .Some(col),
+                                    .None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn Slide.background_color(slide: Slide, prs: Presentation) -> Option<RgbColor> fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    match bg_color_in(doc.clone()) {
+        .Some(c) => return .Some(c),
+        .None => {}
+    }
+    let uri = slide_uri(prs, slide.index)?
+    let rels = opc_load_rels(prs.archive, uri.clone())?
+    match rel_find_by_type(rels.view_of(), REL_SLIDE_LAYOUT) {
+        .Some(r) => {
+            let l_uri = resolve_target(uri.clone(), r.target.clone())
+            match opc_get(prs.archive, l_uri.clone())? {
+                .Some(bytes) => {
+                    let ldoc = XmlDoc.parse_part(bytes.view_of(), l_uri.clone())?
+                    match bg_color_in(ldoc.clone()) {
+                        .Some(c) => return .Some(c),
+                        .None => {}
+                    }
+                    let lrels = opc_load_rels(prs.archive, l_uri.clone())?
+                    match rel_find_by_type(lrels.view_of(), REL_SLIDE_MASTER) {
+                        .Some(mr) => {
+                            let m_uri = resolve_target(l_uri.clone(), mr.target.clone())
+                            match opc_get(prs.archive, m_uri.clone())? {
+                                .Some(mb) => {
+                                    let mdoc = XmlDoc.parse_part(mb.view_of(), m_uri.clone())?
+                                    bg_color_in(mdoc.clone())
+                                }
+                                .None => .None
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn Slide.set_background_color(slide: Slide, mut prs: Presentation, color: RgbColor) -> () fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let cs = match doc.root.find("cSld") {
+        .Some(c) => c,
+        .None => fail PptxError.InvalidPart { uri: slide_uri(prs, slide.index)?, reason: "slide has no cSld" }
+    }
+    let bg = XmlElem.new("p:bg")
+    let fill = XmlElem.new("a:solidFill")
+    let clr = XmlElem.new("a:srgbClr")
+    clr.set_attr("val", RgbColor.to_hex(color.clone()))
+    fill.append_elem(clr)
+    bg.append_elem(fill)
+    let cleaned = cs.with_children_removed(["bg"])
+    let new_cs = cleaned.with_child_inserted_before("spTree", bg)
+    let root = doc.root.with_child_replaced("cSld", new_cs)
+    let new_doc = XmlDoc { root: move root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+    commit_slide(mut prs, slide.index, new_doc)
+}
+
+priv fn notes_uri_for(prs: Presentation, slide_uri_str: str) -> Option<str> fails { PptxError } {
+    let rels = opc_load_rels(prs.archive, slide_uri_str.clone())?
+    match rel_find_by_type(rels.view_of(), REL_NOTES_SLIDE) {
+        .Some(r) => .Some(resolve_target(slide_uri_str.clone(), r.target.clone())),
+        .None => .None
+    }
+}
+
+priv fn notes_text_in_doc(doc: XmlDoc) -> Option<str> {
+    let tree = slide_sp_tree(doc.clone())
+    match find_notes_body(tree.clone()) {
+        .Some(tx) => {
+            let tf = parse_txbody(tx.clone())
+            let t = tf.text()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+}
+
+priv fn find_notes_body(e: XmlElem) -> Option<XmlElem> {
+    if e.named("txBody") {
+        return .Some(e.clone())
+    }
+    if e.named("sp") {
+        let is_body = false
+        match e.find("nvSpPr") {
+            .Some(nv) => match nv.find("nvPr") {
+                .Some(nvpr) => match nvpr.find("ph") {
+                    .Some(ph) => {
+                        if (ph.get_attr("type") ?? "body") == "body" {
+                            is_body = true
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        if is_body {
+            match e.find("txBody") {
+                .Some(tx) => return .Some(tx),
+                .None => {}
+            }
+        }
+    }
+    for chr in e.children {
+        match chr {
+            .Element(c) => match find_notes_body(c.clone()) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn replace_notes_text_in(e: XmlElem, text: str) -> XmlElem {
+    if e.named("sp") {
+        let is_body = false
+        match e.find("nvSpPr") {
+            .Some(nv) => match nv.find("nvPr") {
+                .Some(nvpr) => match nvpr.find("ph") {
+                    .Some(ph) => {
+                        if (ph.get_attr("type") ?? "body") == "body" {
+                            is_body = true
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        if is_body {
+            let tx = build_txbody(TextFrame.plain(text.clone()))
+            if e.find("txBody").is_some() {
+                return e.with_child_replaced("txBody", tx)
+            }
+            return e.with_child_appended(tx)
+        }
+    }
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    for chr in e.children {
+        match chr {
+            .Element(c) => out.children.push(.Element(replace_notes_text_in(c.clone(), text.clone()))),
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    out
+}
+
+pub fn Slide.notes_text(slide: Slide, prs: Presentation) -> Option<str> fails { PptxError } {
+    let uri = slide_uri(prs, slide.index)?
+    match notes_uri_for(prs, uri.clone())? {
+        .Some(n_uri) => match opc_get(prs.archive, n_uri.clone())? {
+            .Some(bytes) => {
+                let doc = XmlDoc.parse_part(bytes.view_of(), n_uri.clone())?
+                notes_text_in_doc(doc.clone())
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> () fails { PptxError } {
+    let uri = slide_uri(prs, slide.index)?
+    match notes_uri_for(prs, uri.clone())? {
+        .Some(n_uri) => {
+            match opc_get(prs.archive, n_uri.clone())? {
+                .Some(bytes) => {
+                    let doc = XmlDoc.parse_part(bytes.view_of(), n_uri.clone())?
+                    let new_root = replace_notes_text_in(doc.root.clone(), text.clone())
+                    let new_doc = XmlDoc { root: new_root, has_decl: doc.has_decl, prolog: doc.prolog.clone(), epilog: doc.epilog.clone() }
+                    opc_put(mut prs.archive, n_uri.clone(), new_doc.to_bytes().view_of(), zip.Method.Deflated)?
+                }
+                .None => fail PptxError.MissingPart { uri: n_uri.clone() }
+            }
+        }
+        .None => {
+            if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
+                opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
+                opc_ensure_override(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
+                let prels = opc_load_rels(prs.archive, prs.pres_uri.clone())?
+                let mrid = rels_add(mut prels, REL_NOTES_MASTER, relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
+                opc_save_rels(mut prs.archive, prs.pres_uri.clone(), prels.view_of())?
+                if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
+                    let lst = XmlElem.new("p:notesMasterIdLst")
+                    let mid = XmlElem.new("p:notesMasterId")
+                    mid.set_attr("r:id", mrid.clone())
+                    lst.append_elem(mid)
+                    prs.pres_doc.root = prs.pres_doc.root.with_child_inserted_after("sldMasterIdLst", lst)
+                    prs.pres_dirty = true
+                }
+            }
+            let n = max_part_number(prs.archive, "ppt/notesSlides/notesSlide", ".xml") + 1u64
+            let n_uri = "ppt/notesSlides/notesSlide$n.xml"
+            let doc = XmlDoc.parse_part(std.bytes.of_str(tpl_notes_slide()).view_of(), n_uri.clone())?
+            let new_root = replace_notes_text_in(doc.root.clone(), text.clone())
+            let new_doc = XmlDoc { root: new_root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
+            opc_put(mut prs.archive, n_uri.clone(), new_doc.to_bytes().view_of(), zip.Method.Deflated)?
+            opc_ensure_override(mut prs.archive, n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")?
+            let nrels: Vec<Rel> = Vec.new<Rel>()
+            let _r1 = rels_add(mut nrels, REL_NOTES_MASTER, relative_target(n_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
+            let _r2 = rels_add(mut nrels, REL_SLIDE, relative_target(n_uri.clone(), uri.clone()))
+            opc_save_rels(mut prs.archive, n_uri.clone(), nrels.view_of())?
+            let srels = opc_load_rels(prs.archive, uri.clone())?
+            let _r3 = rels_add(mut srels, REL_NOTES_SLIDE, relative_target(uri.clone(), n_uri.clone()))
+            opc_save_rels(mut prs.archive, uri.clone(), srels.view_of())?
+        }
+    }
+}
+
+priv fn set_table_in_elem(e: XmlElem, sid: u32, table: Table) -> XmlElem {
+    let local = qn_local(e.name.clone())
+    if local == "graphicFrame" {
+        let (id, _n) = shape_id_name(e.clone())
+        if id == sid {
+            let new_tbl = build_table(table.clone())
+            return e.with_child_replaced("graphic", {
+                let g = XmlElem.new("a:graphic")
+                let gd = XmlElem.new("a:graphicData")
+                gd.set_attr("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")
+                gd.append_elem(new_tbl)
+                g.append_elem(gd)
+                g
+            })
+        }
+    }
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    for chr in e.children {
+        match chr {
+            .Element(c) => out.children.push(.Element(set_table_in_elem(c.clone(), sid, table.clone()))),
+            .Text(tt) => out.children.push(.Text(tt.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    out
+}
+
+/// Replace the whole table of a table shape (e.g. after editing `Table` values).
+pub fn Slide.set_shape_table(slide: Slide, mut prs: Presentation, shape_id: u32, table: Table) -> () fails { PptxError } {
+    let doc = slide_doc(prs, slide.index)?
+    let tree = slide_sp_tree(doc.clone())
+    if find_shape_elem(tree.clone(), shape_id).is_none() {
+        fail PptxError.InvalidArgument { message: "shape $shape_id not found" }
+    }
+    commit_slide(mut prs, slide.index, with_slide_sp_tree(doc.clone(), set_table_in_elem(tree.clone(), shape_id, table.clone())))
+}

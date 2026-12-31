@@ -1,0 +1,88 @@
+namespace blood_pptx
+
+/// Core document properties (`docProps/core.xml`).
+@derive(Eq, Show)
+pub struct CoreProperties {
+    pub title: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub author: Option<str> = .None
+    pub keywords: Option<str> = .None
+    pub comments: Option<str> = .None
+    pub last_modified_by: Option<str> = .None
+    pub created: Option<str> = .None
+    pub modified: Option<str> = .None
+}
+
+priv fn core_child_text(root: XmlElem, local: str) -> Option<str> {
+    match root.find(local) {
+        .Some(e) => {
+            let t = e.text_content()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+}
+
+pub fn CoreProperties.parse(bytes: [u8]) -> CoreProperties fails { PptxError } {
+    let doc = XmlDoc.parse_part(bytes, "docProps/core.xml")?
+    let root = doc.root.clone()
+    CoreProperties {
+        title: core_child_text(root.clone(), "title"),
+        subject: core_child_text(root.clone(), "subject"),
+        author: core_child_text(root.clone(), "creator"),
+        keywords: core_child_text(root.clone(), "keywords"),
+        comments: core_child_text(root.clone(), "description"),
+        last_modified_by: core_child_text(root.clone(), "lastModifiedBy"),
+        created: core_child_text(root.clone(), "created"),
+        modified: core_child_text(root.clone(), "modified")
+    }
+}
+
+priv fn core_push_text(mut parent: XmlElem, name: str, value: Option<str>) {
+    match value {
+        .Some(v) => {
+            let e = XmlElem.new(name)
+            if !v.is_empty() {
+                e.append(.Text(v.clone()))
+            }
+            parent.append_elem(e)
+        }
+        .None => {}
+    }
+}
+
+priv fn core_push_dated(mut parent: XmlElem, name: str, value: Option<str>) {
+    match value {
+        .Some(v) => {
+            let e = XmlElem.new(name)
+            e.set_attr("xsi:type", "dcterms:W3CDTF")
+            if !v.is_empty() {
+                e.append(.Text(v.clone()))
+            }
+            parent.append_elem(e)
+        }
+        .None => {}
+    }
+}
+
+pub fn CoreProperties.to_doc(props: CoreProperties) -> XmlDoc {
+    let root = XmlElem.new("cp:coreProperties")
+    root.set_attr("xmlns:cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
+    root.set_attr("xmlns:dc", "http://purl.org/dc/elements/1.1/")
+    root.set_attr("xmlns:dcterms", "http://purl.org/dc/terms/")
+    root.set_attr("xmlns:dcmitype", "http://purl.org/dc/dcmitype/")
+    root.set_attr("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
+    core_push_text(mut root,  "dc:title", props.title.clone())
+    core_push_text(mut root,  "dc:subject", props.subject.clone())
+    core_push_text(mut root,  "dc:creator", props.author.clone())
+    core_push_text(mut root,  "cp:keywords", props.keywords.clone())
+    core_push_text(mut root,  "dc:description", props.comments.clone())
+    core_push_text(mut root,  "cp:lastModifiedBy", props.last_modified_by.clone())
+    core_push_dated(mut root,  "dcterms:created", props.created.clone())
+    core_push_dated(mut root,  "dcterms:modified", props.modified.clone())
+    XmlDoc { root: move root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
+}
+
+pub fn CoreProperties.to_bytes(props: CoreProperties) -> Vec<u8> {
+    props.to_doc().to_bytes()
+}

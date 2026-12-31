@@ -1,0 +1,513 @@
+namespace blood_pptx
+
+@derive(Copy, Eq, Show)
+pub enum ChartKind { BarClustered, ColumnClustered, Line, Pie }
+
+@derive(Eq, Show)
+pub struct ChartSeries {
+    pub name: str
+    pub values: Vec<f64>
+}
+
+@derive(Eq, Show)
+pub struct CategoryChartData {
+    pub categories: Vec<str>
+    pub series: Vec<ChartSeries>
+}
+
+@derive(Eq, Show)
+pub struct Chart {
+    pub kind: ChartKind
+    pub title: Option<str> = .None
+    pub data: CategoryChartData
+    pub workbook_uri: Option<str> = .None
+}
+
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { _ => fallback }
+}
+
+priv fn cache_points(cache: XmlElem) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match cache.find("ptCount") {
+        .Some(_) => {}
+        .None => {}
+    }
+    for chr in cache.children {
+        match chr {
+            .Element(c) => {
+                if c.named("pt") {
+                    match c.find("v") {
+                        .Some(v) => out.push(v.text_content()),
+                        .None => out.push("")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn ref_cache_texts(ref_elem: XmlElem, cache_local: str) -> Vec<str> {
+    match ref_elem.find(cache_local) {
+        .Some(cache) => cache_points(cache.clone()),
+        .None => Vec.new<str>()
+    }
+}
+
+priv fn parse_series(ser: XmlElem) -> ChartSeries {
+    let name: str = ""
+    match ser.find("tx") {
+        .Some(tx) => {
+            match tx.find("strRef") {
+                .Some(sr) => {
+                    let pts = ref_cache_texts(sr.clone(), "strCache")
+                    if pts.len() > 0u64 {
+                        name = pts[0].clone()
+                    }
+                }
+                .None => match tx.find("v") {
+                    .Some(v) => name = v.text_content(),
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let values: Vec<f64> = Vec.new<f64>()
+    match ser.find("val") {
+        .Some(val) => match val.find("numRef") {
+            .Some(nr) => {
+                for t in ref_cache_texts(nr.clone(), "numCache") {
+                    values.push(parse_f64_or(t.clone(), 0.0))
+                }
+            }
+            .None => {}
+        }
+        .None => match ser.find("yVal") {
+            .Some(val) => match val.find("numRef") {
+                .Some(nr) => {
+                    for t in ref_cache_texts(nr.clone(), "numCache") {
+                        values.push(parse_f64_or(t.clone(), 0.0))
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    ChartSeries { name, values }
+}
+
+pub fn Chart.parse_doc(doc: XmlDoc) -> Option<Chart> {
+    let root = doc.root.clone()
+    if !root.named("chartSpace") {
+        return .None
+    }
+    let chart_elem = match root.find("chart") {
+        .Some(c) => c,
+        .None => return .None
+    }
+    let kind = ChartKind.ColumnClustered
+    let plot: Option<XmlElem> = .None
+    match chart_elem.find("plotArea") {
+        .Some(pa) => {
+            match pa.first_element() {
+                .Some(first) => {
+                    let lname = qn_local(first.name.clone())
+                    if lname == "barChart" {
+                        let is_col = true
+                        match first.find("barDir") {
+                            .Some(bd) => {
+                                if (bd.get_attr("val") ?? "col") == "bar" {
+                                    is_col = false
+                                }
+                            }
+                            .None => {}
+                        }
+                        kind = if is_col { ChartKind.ColumnClustered } else { ChartKind.BarClustered }
+                    } else if lname == "lineChart" {
+                        kind = ChartKind.Line
+                    } else if lname == "pieChart" {
+                        kind = ChartKind.Pie
+                    }
+                    plot = .Some(first)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let plot_elem = match plot {
+        .Some(p) => p,
+        .None => return .None
+    }
+    let series: Vec<ChartSeries> = Vec.new<ChartSeries>()
+    let categories: Vec<str> = Vec.new<str>()
+    for chr in plot_elem.children {
+        match chr {
+            .Element(c) => {
+                if c.named("ser") {
+                    series.push(parse_series(c.clone()))
+                    if categories.is_empty() {
+                        match c.find("cat") {
+                            .Some(cat) => {
+                                match cat.find("strRef") {
+                                    .Some(sr) => categories = ref_cache_texts(sr.clone(), "strCache"),
+                                    .None => match cat.find("numRef") {
+                                        .Some(nr) => categories = ref_cache_texts(nr.clone(), "numCache"),
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let title: Option<str> = .None
+    match chart_elem.find("title") {
+        .Some(t) => {
+            let txt = t.text_content()
+            if !txt.is_empty() {
+                title = .Some(txt)
+            }
+        }
+        .None => {}
+    }
+    .Some(Chart { kind, title, data: CategoryChartData { categories, series }, workbook_uri: .None })
+}
+
+priv fn col_letter(n: u64) -> str {
+    // 1 -> A, 26 -> Z, 27 -> AA
+    let out: str = ""
+    let x = n
+    while x > 0u64 {
+        x -= 1u64
+        let ch = (65u64 + (x % 26u64)).to_u8()
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ch)
+        out = "${std.text.from_utf8_lossy(b.view_of())}$out"
+        x /= 26u64
+    }
+    if out.is_empty() { "A" } else { out }
+}
+
+priv fn ser_elem(data: CategoryChartData, s_idx: u64, kind: ChartKind) -> XmlElem {
+    let ser = XmlElem.new("c:ser")
+    let idx_e = XmlElem.new("c:idx")
+    idx_e.set_attr("val", "$s_idx")
+    ser.append_elem(idx_e)
+    let order = XmlElem.new("c:order")
+    order.set_attr("val", "$s_idx")
+    ser.append_elem(order)
+    let series = data.series[s_idx].clone()
+    let col = col_letter(s_idx + 2u64)
+    // tx: series name
+    let tx = XmlElem.new("c:tx")
+    let tx_ref = XmlElem.new("c:strRef")
+    let tx_f = XmlElem.new("c:f")
+    let tx_ref_text: str = "Sheet1!$"
+    let tx_ref_text2: str = tx_ref_text.clone()
+    tx_ref_text2.push(col.clone())
+    tx_ref_text2.push("$1")
+    tx_f.append(.Text(tx_ref_text2.clone()))
+    tx_ref.append_elem(tx_f)
+    let tx_cache = XmlElem.new("c:strCache")
+    let tx_count = XmlElem.new("c:ptCount")
+    tx_count.set_attr("val", "1")
+    tx_cache.append_elem(tx_count)
+    let tx_pt = XmlElem.new("c:pt")
+    tx_pt.set_attr("idx", "0")
+    let tx_v = XmlElem.new("c:v")
+    tx_v.append(.Text(series.name.clone()))
+    tx_pt.append_elem(tx_v)
+    tx_cache.append_elem(tx_pt)
+    tx_ref.append_elem(tx_cache)
+    tx.append_elem(tx_ref)
+    ser.append_elem(tx)
+    // cat
+    let cat = XmlElem.new("c:cat")
+    let cat_ref = XmlElem.new("c:strRef")
+    let n = data.categories.len()
+    let cat_f = XmlElem.new("c:f")
+    cat_f.append(.Text("Sheet1!$$A$$2:$$A$${n + 1u64}"))
+    cat_ref.append_elem(cat_f)
+    let cat_cache = XmlElem.new("c:strCache")
+    let cat_count = XmlElem.new("c:ptCount")
+    cat_count.set_attr("val", "$n")
+    cat_cache.append_elem(cat_count)
+    let i: u64 = 0u64
+    while i < n {
+        let pt = XmlElem.new("c:pt")
+        pt.set_attr("idx", "$i")
+        let v = XmlElem.new("c:v")
+        v.append(.Text(data.categories[i].clone()))
+        pt.append_elem(v)
+        cat_cache.append_elem(pt)
+        i += 1u64
+    }
+    cat_ref.append_elem(cat_cache)
+    cat.append_elem(cat_ref)
+    ser.append_elem(cat)
+    // val
+    let val_name = if kind is .Pie { "c:yVal" } else { "c:val" }
+    let val = XmlElem.new(val_name)
+    let val_ref = XmlElem.new("c:numRef")
+    let val_f = XmlElem.new("c:f")
+    let vf1: str = "Sheet1!$"
+    vf1.push(col.clone())
+    vf1.push("$2:$")
+    vf1.push(col.clone())
+    vf1.push("$")
+    vf1.push("${n + 1u64}")
+    val_f.append(.Text(vf1.clone()))
+    val_ref.append_elem(val_f)
+    let val_cache = XmlElem.new("c:numCache")
+    let fmt = XmlElem.new("c:formatCode")
+    fmt.append(.Text("General"))
+    val_cache.append_elem(fmt)
+    let val_count = XmlElem.new("c:ptCount")
+    val_count.set_attr("val", "${series.values.len()}")
+    val_cache.append_elem(val_count)
+    let j: u64 = 0u64
+    while j < series.values.len() {
+        let pt = XmlElem.new("c:pt")
+        pt.set_attr("idx", "$j")
+        let v = XmlElem.new("c:v")
+        v.append(.Text(fmt_f64(series.values[j])))
+        pt.append_elem(v)
+        val_cache.append_elem(pt)
+        j += 1u64
+    }
+    val_ref.append_elem(val_cache)
+    val.append_elem(val_ref)
+    ser.append_elem(val)
+    ser
+}
+
+pub fn Chart.to_doc(chart: Chart) -> XmlDoc {
+    let root = XmlElem.new("c:chartSpace")
+    root.set_attr("xmlns:c", "http://schemas.openxmlformats.org/drawingml/2006/chart")
+    root.set_attr("xmlns:a", NS_A)
+    root.set_attr("xmlns:r", NS_R)
+    let date1904 = XmlElem.new("c:date1904")
+    date1904.set_attr("val", "0")
+    root.append_elem(date1904)
+    let chart_e = XmlElem.new("c:chart")
+    match chart.title {
+        .Some(t) => {
+            let title_e = XmlElem.new("c:title")
+            let rich = XmlElem.new("c:rich")
+            rich.append_elem(XmlElem.new("a:bodyPr"))
+            rich.append_elem(XmlElem.new("a:lstStyle"))
+            let p = XmlElem.new("a:p")
+            let ppr = XmlElem.new("a:pPr")
+            let def = XmlElem.new("a:defRPr")
+            ppr.append_elem(def)
+            p.append_elem(ppr)
+            let r = XmlElem.new("a:r")
+            let rt = XmlElem.new("a:t")
+            rt.append(.Text(t.clone()))
+            r.append_elem(rt)
+            p.append_elem(r)
+            rich.append_elem(p)
+            title_e.append_elem(rich)
+            chart_e.append_elem(title_e)
+            let del = XmlElem.new("c:autoTitleDeleted")
+            del.set_attr("val", "0")
+            chart_e.append_elem(del)
+        }
+        .None => {
+            let del = XmlElem.new("c:autoTitleDeleted")
+            del.set_attr("val", "1")
+            chart_e.append_elem(del)
+        }
+    }
+    let plot_area = XmlElem.new("c:plotArea")
+    let plot_name = match chart.kind {
+        .BarClustered => "c:barChart",
+        .ColumnClustered => "c:barChart",
+        .Line => "c:lineChart",
+        .Pie => "c:pieChart"
+    }
+    let plot = XmlElem.new(plot_name)
+    if chart.kind is .BarClustered || chart.kind is .ColumnClustered {
+        let dir_e = XmlElem.new("c:barDir")
+        dir_e.set_attr("val", if chart.kind is .ColumnClustered { "col" } else { "bar" })
+        plot.append_elem(dir_e)
+        let grp = XmlElem.new("c:grouping")
+        grp.set_attr("val", "clustered")
+        plot.append_elem(grp)
+    }
+    if chart.kind is .Pie {
+        let vc = XmlElem.new("c:varyColors")
+        vc.set_attr("val", "1")
+        plot.append_elem(vc)
+    }
+    if chart.kind is .Line {
+        let grp = XmlElem.new("c:grouping")
+        grp.set_attr("val", "standard")
+        plot.append_elem(grp)
+    }
+    let s: u64 = 0u64
+    while s < chart.data.series.len() {
+        plot.append_elem(ser_elem(chart.data.clone(), s, chart.kind.clone()))
+        s += 1u64
+    }
+    let ax1 = XmlElem.new("c:axId")
+    ax1.set_attr("val", "-2068027336")
+    plot.append_elem(ax1)
+    let ax2 = XmlElem.new("c:axId")
+    ax2.set_attr("val", "-2113994440")
+    plot.append_elem(ax2)
+    plot_area.append_elem(plot)
+    if chart.kind != ChartKind.Pie {
+        let cat_ax = XmlElem.new("c:catAx")
+        let a1 = XmlElem.new("c:axId")
+        a1.set_attr("val", "-2068027336")
+        cat_ax.append_elem(a1)
+        let scaling = XmlElem.new("c:scaling")
+        let orient = XmlElem.new("c:orientation")
+        orient.set_attr("val", "minMax")
+        scaling.append_elem(orient)
+        cat_ax.append_elem(scaling)
+        let del = XmlElem.new("c:delete")
+        del.set_attr("val", "0")
+        cat_ax.append_elem(del)
+        let pos = XmlElem.new("c:axPos")
+        pos.set_attr("val", if chart.kind is .BarClustered { "l" } else { "b" })
+        cat_ax.append_elem(pos)
+        let cross = XmlElem.new("c:crossAx")
+        cross.set_attr("val", "-2113994440")
+        cat_ax.append_elem(cross)
+        let crosses = XmlElem.new("c:crosses")
+        crosses.set_attr("val", "autoZero")
+        cat_ax.append_elem(crosses)
+        plot_area.append_elem(cat_ax)
+        let val_ax = XmlElem.new("c:valAx")
+        let a2 = XmlElem.new("c:axId")
+        a2.set_attr("val", "-2113994440")
+        val_ax.append_elem(a2)
+        let scaling2 = XmlElem.new("c:scaling")
+        val_ax.append_elem(scaling2)
+        let del2 = XmlElem.new("c:delete")
+        del2.set_attr("val", "0")
+        val_ax.append_elem(del2)
+        let pos2 = XmlElem.new("c:axPos")
+        pos2.set_attr("val", if chart.kind is .BarClustered { "b" } else { "l" })
+        val_ax.append_elem(pos2)
+        let grid = XmlElem.new("c:majorGridlines")
+        val_ax.append_elem(grid)
+        let cross2 = XmlElem.new("c:crossAx")
+        cross2.set_attr("val", "-2068027336")
+        val_ax.append_elem(cross2)
+        let crosses2 = XmlElem.new("c:crosses")
+        crosses2.set_attr("val", "autoZero")
+        val_ax.append_elem(crosses2)
+        plot_area.append_elem(val_ax)
+    }
+    chart_e.append_elem(plot_area)
+    let disp = XmlElem.new("c:dispBlanksAs")
+    disp.set_attr("val", "gap")
+    chart_e.append_elem(disp)
+    root.append_elem(chart_e)
+    let txpr = XmlElem.new("c:txPr")
+    txpr.append_elem(XmlElem.new("a:bodyPr"))
+    txpr.append_elem(XmlElem.new("a:lstStyle"))
+    let p = XmlElem.new("a:p")
+    let ppr = XmlElem.new("a:pPr")
+    let defr = XmlElem.new("a:defRPr")
+    defr.set_attr("sz", "1800")
+    ppr.append_elem(defr)
+    p.append_elem(ppr)
+    let end = XmlElem.new("a:endParaRPr")
+    end.set_attr("lang", "en-US")
+    p.append_elem(end)
+    txpr.append_elem(p)
+    root.append_elem(txpr)
+    let ext = XmlElem.new("c:externalData")
+    ext.set_attr("r:id", "rId1")
+    let upd = XmlElem.new("c:autoUpdate")
+    upd.set_attr("val", "0")
+    ext.append_elem(upd)
+    root.append_elem(ext)
+    XmlDoc { root: move root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
+}
+
+priv fn str_index_of(strings: [str], needle: str) -> u64 {
+    let i: u64 = 0u64
+    while i < strings.len() {
+        if strings[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn build_embedded_xlsx(data: CategoryChartData) -> Vec<u8> {
+    let strings: Vec<str> = Vec.new<str>()
+    for s in data.series {
+        if !strings.contains(s.name.clone()) {
+            strings.push(s.name.clone())
+        }
+    }
+    for c in data.categories {
+        if !strings.contains(c.clone()) {
+            strings.push(c.clone())
+        }
+    }
+    let sheet = std.bytes.Bytes.new()
+    sheet.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1\"/><sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/><sheetData>")
+    sheet.push_str("<row r=\"1\">")
+    let si: u64 = 0u64
+    while si < data.series.len() {
+        let col = col_letter(si + 2u64)
+        sheet.push_str("<c r=\"${col}1\" t=\"s\"><v>${str_index_of(strings.view_of(), data.series[si].name.clone())}</v></c>")
+        si += 1u64
+    }
+    sheet.push_str("</row>")
+    let ri: u64 = 0u64
+    while ri < data.categories.len() {
+        let rownum = ri + 2u64
+        sheet.push_str("<row r=\"$rownum\">")
+        sheet.push_str("<c r=\"A$rownum\" t=\"s\"><v>${str_index_of(strings.view_of(), data.categories[ri].clone())}</v></c>")
+        let si2: u64 = 0u64
+        while si2 < data.series.len() {
+            let col = col_letter(si2 + 2u64)
+            let v = if si2 < data.series.len() && ri < data.series[si2].values.len() { data.series[si2].values[ri] } else { 0.0 }
+            sheet.push_str("<c r=\"${col}$rownum\"><v>${fmt_f64(v)}</v></c>")
+            si2 += 1u64
+        }
+        sheet.push_str("</row>")
+        ri += 1u64
+    }
+    sheet.push_str("</sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>")
+    let sst = std.bytes.Bytes.new()
+    sst.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"${strings.len()}\" uniqueCount=\"${strings.len()}\">")
+    for s in strings {
+        sst.push_str("<si><t>")
+        xml.escape_text(mut sst, s.clone())
+        sst.push_str("</t></si>")
+    }
+    sst.push_str("</sst>")
+    let arch = zip.Archive.new()
+    let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>"
+    let _r1 = try { zip.Archive.put(mut arch, "[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)? } catch { _ => () }
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    let _r2 = try { zip.Archive.put(mut arch, "_rels/.rels", std.bytes.of_str(rels).view_of(), .Deflated)? } catch { _ => () }
+    let wb = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr calcId=\"124519\" fullCalcOnLoad=\"1\"/></workbook>"
+    let _r3 = try { zip.Archive.put(mut arch, "xl/workbook.xml", std.bytes.of_str(wb).view_of(), .Deflated)? } catch { _ => () }
+    let wbrels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"
+    let _r4 = try { zip.Archive.put(mut arch, "xl/_rels/workbook.xml.rels", std.bytes.of_str(wbrels).view_of(), .Deflated)? } catch { _ => () }
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles><dxfs count=\"0\"/><tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>"
+    let _r5 = try { zip.Archive.put(mut arch, "xl/styles.xml", std.bytes.of_str(styles).view_of(), .Deflated)? } catch { _ => () }
+    let _r6 = try { zip.Archive.put(mut arch, "xl/sharedStrings.xml", sst.view_of(), .Deflated)? } catch { _ => () }
+    let _r7 = try { zip.Archive.put(mut arch, "xl/worksheets/sheet1.xml", sheet.view_of(), .Deflated)? } catch { _ => () }
+    zip.Archive.to_bytes(arch)
+}

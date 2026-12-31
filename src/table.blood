@@ -1,0 +1,221 @@
+namespace blood_pptx
+
+@derive(Eq, Show)
+pub struct Cell {
+    pub text: TextFrame
+    pub fill: Fill = Fill.Inherited
+    pub row_span: u32 = 1
+    pub col_span: u32 = 1
+    pub h_merge: bool = false
+    pub v_merge: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    pub height: Emu
+    pub cells: Vec<Cell>
+}
+
+@derive(Eq, Show)
+pub struct Table {
+    pub col_widths: Vec<Emu>
+    pub rows: Vec<Row>
+}
+
+pub fn Table.cell(t: Table, row: u64, col: u64) -> Option<Cell> {
+    if row >= t.rows.len() {
+        return .None
+    }
+    let r = t.rows[row].clone()
+    if col >= r.cells.len() {
+        return .None
+    }
+    .Some(r.cells[col].clone())
+}
+
+pub fn Table.set_cell_text(mut t: Table, row: u64, col: u64, text: str) -> () fails { PptxError } {
+    if row >= t.rows.len() {
+        fail PptxError.IndexOutOfRange { kind: "table row", index: row, len: t.rows.len() }
+    }
+    let r = t.rows[row].clone()
+    if col >= r.cells.len() {
+        fail PptxError.IndexOutOfRange { kind: "table col", index: col, len: r.cells.len() }
+    }
+    let cell = r.cells[col].clone()
+    cell.text = TextFrame.plain(text.clone())
+    t.rows[row].cells[col] = cell
+}
+
+pub fn Table.merge_cells(mut t: Table, r1: u64, c1: u64, r2: u64, c2: u64) -> () fails { PptxError } {
+    if r2 >= t.rows.len() || c2 >= t.rows[r1].cells.len() {
+        fail PptxError.InvalidArgument { message: "merge range out of bounds" }
+    }
+    let r = r1
+    while r <= r2 {
+        let c = c1
+        while c <= c2 {
+            let cell = t.rows[r].cells[c].clone()
+            if r == r1 && c == c1 {
+                cell.col_span = (c2 - c1 + 1u64).to_u32()
+                cell.row_span = (r2 - r1 + 1u64).to_u32()
+                cell.h_merge = false
+                cell.v_merge = false
+            } else {
+                if c > c1 {
+                    cell.h_merge = true
+                }
+                if r > r1 {
+                    cell.v_merge = true
+                }
+            }
+            t.rows[r].cells[c] = cell
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+pub fn parse_table(tbl: XmlElem) -> Table {
+    let table = Table { col_widths: Vec.new<Emu>(), rows: Vec.new<Row>() }
+    for chr in tbl.children {
+        match chr {
+            .Element(c) => {
+                if c.named("tblGrid") {
+                    for g in c.children {
+                        match g {
+                            .Element(ge) => {
+                                if ge.named("gridCol") {
+                                    table.col_widths.push(parse_emu(ge.get_attr("w") ?? "", 0))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if c.named("tr") {
+                    let row = Row { height: parse_emu(c.get_attr("h") ?? "", 0), cells: Vec.new<Cell>() }
+                    for tc in c.children {
+                        match tc {
+                            .Element(t) => {
+                                if t.named("tc") {
+                                    row.cells.push(parse_cell(t.clone()))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    table.rows.push(row)
+                }
+            }
+            _ => {}
+        }
+    }
+    table
+}
+
+priv fn parse_cell(tc: XmlElem) -> Cell {
+    let cell = Cell { text: empty_text_frame(), fill: Fill.Inherited, row_span: 1, col_span: 1, h_merge: false, v_merge: false }
+    match tc.get_attr("gridSpan") {
+        .Some(v) => cell.col_span = parse_i64_or(v, 1).to_u32(),
+        .None => {}
+    }
+    match tc.get_attr("rowSpan") {
+        .Some(v) => cell.row_span = parse_i64_or(v, 1).to_u32(),
+        .None => {}
+    }
+    match tc.get_attr("hMerge") {
+        .Some(v) => cell.h_merge = v == "1" || v == "true",
+        .None => {}
+    }
+    match tc.get_attr("vMerge") {
+        .Some(v) => cell.v_merge = v == "1" || v == "true",
+        .None => {}
+    }
+    for chr in tc.children {
+        match chr {
+            .Element(c) => {
+                if c.named("txBody") {
+                    cell.text = parse_txbody(c.clone())
+                } else if c.named("tcPr") {
+                    cell.fill = parse_fill(c.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    cell
+}
+
+pub fn build_table(tbl: Table) -> XmlElem {
+    let root = XmlElem.new("a:tbl")
+    let pr = XmlElem.new("a:tblPr")
+    pr.set_attr("firstRow", "1")
+    pr.set_attr("bandRow", "1")
+    let sid = XmlElem.new("a:tableStyleId")
+    sid.append(.Text("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
+    pr.append_elem(sid)
+    root.append_elem(pr)
+    let grid = XmlElem.new("a:tblGrid")
+    for w in tbl.col_widths {
+        let gc = XmlElem.new("a:gridCol")
+        gc.set_attr("w", emu_str(w))
+        grid.append_elem(gc)
+    }
+    root.append_elem(grid)
+    for r in tbl.rows {
+        let tr = XmlElem.new("a:tr")
+        tr.set_attr("h", emu_str(r.height))
+        for cell in r.cells {
+            tr.append_elem(build_cell(cell.clone()))
+        }
+        root.append_elem(tr)
+    }
+    root
+}
+
+priv fn build_cell(cell: Cell) -> XmlElem {
+    let tc = XmlElem.new("a:tc")
+    if cell.col_span > 1u32 {
+        tc.set_attr("gridSpan", "${cell.col_span}")
+    }
+    if cell.row_span > 1u32 {
+        tc.set_attr("rowSpan", "${cell.row_span}")
+    }
+    if cell.h_merge {
+        tc.set_attr("hMerge", "1")
+    }
+    if cell.v_merge {
+        tc.set_attr("vMerge", "1")
+    }
+    tc.append_elem(build_cell_txbody(cell.text.clone()))
+    let tc_pr = XmlElem.new("a:tcPr")
+    match build_fill(cell.fill) {
+        .Some(f) => tc_pr.append_elem(f),
+        .None => {}
+    }
+    tc.append_elem(tc_pr)
+    tc
+}
+
+pub fn empty_table(rows: u64, cols: u64, rect: Rect) -> Table {
+    let col_w = if cols > 0u64 { rect.width.raw / cols.to_i64() } else { rect.width.raw }
+    let row_h = if rows > 0u64 { rect.height.raw / rows.to_i64() } else { rect.height.raw }
+    let widths: Vec<Emu> = Vec.new<Emu>()
+    let c: u64 = 0u64
+    while c < cols {
+        widths.push(Emu { raw: col_w })
+        c += 1u64
+    }
+    let row_list: Vec<Row> = Vec.new<Row>()
+    let r: u64 = 0u64
+    while r < rows {
+        let cells: Vec<Cell> = Vec.new<Cell>()
+        let c2: u64 = 0u64
+        while c2 < cols {
+            cells.push(Cell { text: empty_text_frame(), fill: Fill.Inherited, row_span: 1, col_span: 1, h_merge: false, v_merge: false })
+            c2 += 1u64
+        }
+        row_list.push(Row { height: Emu { raw: row_h }, cells })
+        r += 1u64
+    }
+    Table { col_widths: widths, rows: row_list }
+}

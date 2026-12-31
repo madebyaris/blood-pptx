@@ -394,3 +394,119 @@ pub fn XmlDoc.to_bytes(doc: XmlDoc) -> Vec<u8> {
     out.into_vec()
 }
 
+
+/// First direct child element, if any (cloned).
+pub fn XmlElem.first_element(e: XmlElem) -> Option<XmlElem> {
+    for chr in e.children {
+        match chr {
+            .Element(c) => return .Some(c.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Rebuild `e` with the first child element of local name `local` replaced by `new_child`
+/// (appended at the end when no such child exists).
+pub fn XmlElem.with_child_replaced(e: XmlElem, local: str, new_child: XmlElem) -> XmlElem {
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    let done = false
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if !done && qn_local(c.name.clone()) == local {
+                    out.children.push(.Element(new_child.clone()))
+                    done = true
+                } else {
+                    out.children.push(.Element(c.clone()))
+                }
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    if !done {
+        out.children.push(.Element(new_child.clone()))
+    }
+    out
+}
+
+pub fn XmlElem.with_child_appended(e: XmlElem, new_child: XmlElem) -> XmlElem {
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: e.children.clone() }
+    out.children.push(.Element(new_child.clone()))
+    out
+}
+
+/// Rebuild `e` without direct child elements whose local name is in `locals`.
+pub fn XmlElem.with_children_removed(e: XmlElem, locals: [str]) -> XmlElem {
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if !slice_contains(locals, qn_local(c.name.clone())) {
+                    out.children.push(.Element(c.clone()))
+                }
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    out
+}
+
+/// Rebuild `e` with `new_child` inserted right after the first child with local name `local`
+/// (appended at the end when absent).
+pub fn XmlElem.with_child_inserted_after(e: XmlElem, local: str, new_child: XmlElem) -> XmlElem {
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    let done = false
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                out.children.push(.Element(c.clone()))
+                if !done && qn_local(c.name.clone()) == local {
+                    out.children.push(.Element(new_child.clone()))
+                    done = true
+                }
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    if !done {
+        out.children.push(.Element(new_child.clone()))
+    }
+    out
+}
+
+/// Rebuild `e` with `new_child` inserted before the first child with local name `local`
+/// (prepended when absent).
+pub fn XmlElem.with_child_inserted_before(e: XmlElem, local: str, new_child: XmlElem) -> XmlElem {
+    let out = XmlElem { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec.new<XmlNode>() }
+    let done = false
+    for chr in e.children {
+        match chr {
+            .Element(c) => {
+                if !done && qn_local(c.name.clone()) == local {
+                    out.children.push(.Element(new_child.clone()))
+                    done = true
+                }
+                out.children.push(.Element(c.clone()))
+            }
+            .Text(t) => out.children.push(.Text(t.clone())),
+            .Raw(r) => out.children.push(.Raw(r.clone()))
+        }
+    }
+    if !done {
+        out.children.push(.Element(new_child.clone()))
+    }
+    out
+}
+
+pub fn slice_contains(list: [str], needle: str) -> bool {
+    for item in list {
+        if item.clone() == needle {
+            return true
+        }
+    }
+    false
+}
