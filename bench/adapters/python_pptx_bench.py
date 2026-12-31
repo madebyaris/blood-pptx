@@ -78,6 +78,24 @@ def main():
         for slide in prs.slides:
             lines.extend(shape_texts(slide))
         print("\n".join(lines))
+    elif op == "replace_all":
+        def replace_in_tf(tf):
+            for para in tf.paragraphs:
+                full = "".join(r.text for r in para.runs)
+                if "slide" in full:
+                    new_text = full.replace("slide", "deck")
+                    for idx, r in enumerate(para.runs):
+                        r.text = new_text if idx == 0 else ""
+        prs = Presentation(deck)
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    replace_in_tf(shape.text_frame)
+                if shape.has_table:
+                    for row in shape.table.rows:
+                        for cell in row.cells:
+                            replace_in_tf(cell.text_frame)
+        prs.save(out)
     elif op in ("edit1", "save"):
         prs = Presentation(deck)
         run = first_text_run(prs.slides[0])
