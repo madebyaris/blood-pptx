@@ -343,11 +343,28 @@ priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if out_path.ends_with(".svg") { "svg" } else { "png" }
         }
     }
+    let opts = blood_pptx.preview.PreviewOptions { width_px: width, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+    if format.clone() != "svg" {
+        let prs = try { blood_pptx.Presentation.open_streaming(path.clone())? } catch { e => {
+            std.sys.Stdio.eprintln("bppt preview: $e")
+            return 1u8
+        } }
+        let png = try { blood_pptx.preview.render_slide_png_fs(prs, slide_n, opts.clone())? } catch { e => {
+            std.sys.Stdio.eprintln("bppt preview: $e")
+            return 1u8
+        } }
+        let written2 = try { std.sys.Fs.write(out_path.clone(), png)? } catch { e => {
+            std.sys.Stdio.eprintln("bppt preview: $e")
+            return 1u8
+        } }
+        let _ = written2
+        print_out("wrote $out_path\n")
+        return 0u8
+    }
     let prs = try { blood_pptx.Presentation.open(path.clone())? } catch { e => {
         std.sys.Stdio.eprintln("bppt preview: $e")
         return 1u8
     } }
-    let opts = blood_pptx.preview.PreviewOptions { width_px: width, height_px: .None, background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
     if format.clone() == "svg" {
         let svg = try { blood_pptx.preview.render_slide_svg(prs, slide_n, opts.clone())? } catch { e => {
             std.sys.Stdio.eprintln("bppt preview: $e")
@@ -361,16 +378,6 @@ priv fn run_preview(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         print_out("wrote $out_path\n")
         return 0u8
     }
-    let png = try { blood_pptx.preview.render_slide_png(prs, slide_n, opts.clone())? } catch { e => {
-        std.sys.Stdio.eprintln("bppt preview: $e")
-        return 1u8
-    } }
-    let written2 = try { std.sys.Fs.write(out_path.clone(), png)? } catch { e => {
-        std.sys.Stdio.eprintln("bppt preview: $e")
-        return 1u8
-    } }
-    let _ = written2
-    print_out("wrote $out_path\n")
     0u8
 }
 

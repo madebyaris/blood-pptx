@@ -1,0 +1,9 @@
+{
+  "name": "blood-pptx-bench",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Bench harness only (pptxgenjs adapter). Never a runtime dependency.",
+  "dependencies": {
+    "pptxgenjs": "4.0.1"
+  }
+}

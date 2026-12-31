@@ -9,3 +9,4 @@ bench/.bin/
 bench/adapters/node_modules/
 bench/adapters/poi_bench/classes/
 __pycache__/
+bench/node_modules/

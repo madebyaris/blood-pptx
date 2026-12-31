@@ -5,6 +5,18 @@ namespace blood_pptx
 // explicit textboxes/tables/charts/pictures at spec positions, which every
 // renderer (python-pptx, LibreOffice, our preview) reads identically.
 
+priv fn elem_to_string(e: XmlElem) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    serialize_elem(e.clone(), mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn xml_escape_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    xml.escape_text(mut out, s.clone())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn emu_raw(v: u64) -> Emu {
     Emu { raw: v.to_i64() }
 }
@@ -155,13 +167,12 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
     for slide_spec in spec.slides.view_of() {
         let idx: u64 = prs.add_slide(0)?
         let slide: Slide = prs.slide(idx)?
-        let bg_hex: str = if slide_spec.bg != "" { slide_spec.bg.clone() } else { theme.bg.clone() }
-        if bg_hex != "" {
-            let bgc: RgbColor = rgb_of(bg_hex.clone(), RgbColor { r: 255, g: 255, b: 255 })
-            slide.set_background_color( mut prs, bgc)?
-        }
         let all_paras: Vec<ParaSpec> = slide_spec.paras.clone()
-        // Title.
+        // Direct writer path: serialize shape elements to strings and splice
+        // them into the template slide XML (no DOM parse/clone per slide).
+        let slide_uri_str: str = prs.slides[idx].uri.clone()
+        let shapes_xml: str = ""
+        let sid: u32 = 2u32
         if !slide_spec.title_runs.is_empty() {
             let rect: Rect = if slide_spec.layout == "title" {
                 textbox_rect(685800, 1500000, 7776000, 1500000)
@@ -170,11 +181,11 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             } else {
                 textbox_rect(457200, 274638, 8229600, 1143000)
             }
-            let shape_id: u64 = slide.add_textbox( mut prs, rect)?
             let tf: TextFrame = runs_to_tf(slide_spec.title_runs.clone(), 32.0, fg, theme.font_title.clone())
-            slide.set_shape_text( mut prs, shape_id.to_u32(), tf)?
+            let shape = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect.clone(), Fill.None, LineStyle {}, tf)
+            shapes_xml.push(elem_to_string(shape))
+            sid += 1u32
         }
-        // Subtitle.
         if !slide_spec.subtitle_runs.is_empty() {
             let rect2: Rect = if slide_spec.layout == "title" {
                 textbox_rect(685800, 3200000, 7776000, 1200000)
@@ -183,36 +194,34 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             } else {
                 textbox_rect(457200, 1450000, 8229600, 800000)
             }
-            let sid2: u64 = slide.add_textbox( mut prs, rect2)?
             let tf2: TextFrame = runs_to_tf(slide_spec.subtitle_runs.clone(), 20.0, muted, theme.font_body.clone())
-            slide.set_shape_text( mut prs, sid2.to_u32(), tf2)?
+            let shape2 = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect2.clone(), Fill.None, LineStyle {}, tf2)
+            shapes_xml.push(elem_to_string(shape2))
+            sid += 1u32
         }
-        // Body paragraphs.
         if slide_spec.layout == "two-column" {
             let left: Vec<ParaSpec> = if slide_spec.left_paras.is_empty() { all_paras.clone() } else { slide_spec.left_paras.clone() }
             if !left.is_empty() {
                 let rect3: Rect = textbox_rect(457200, 1600200, 4023360, 4525962)
-                let sid3: u64 = slide.add_textbox( mut prs, rect3)?
-                slide.set_shape_text( mut prs, sid3.to_u32(), paras_to_tf(left.clone(), 18.0, fg, theme.font_body.clone()))?
+                let shape3 = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect3.clone(), Fill.None, LineStyle {}, paras_to_tf(left.clone(), 18.0, fg, theme.font_body.clone()))
+                shapes_xml.push(elem_to_string(shape3))
+                sid += 1u32
             }
             if !slide_spec.right_paras.is_empty() {
                 let rect4: Rect = textbox_rect(4663440, 1600200, 4023360, 4525962)
-                let sid4: u64 = slide.add_textbox( mut prs, rect4)?
-                slide.set_shape_text( mut prs, sid4.to_u32(), paras_to_tf(slide_spec.right_paras.clone(), 18.0, fg, theme.font_body.clone()))?
+                let shape4 = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect4.clone(), Fill.None, LineStyle {}, paras_to_tf(slide_spec.right_paras.clone(), 18.0, fg, theme.font_body.clone()))
+                shapes_xml.push(elem_to_string(shape4))
+                sid += 1u32
             }
         } else if !all_paras.is_empty() {
-            let rect5: Rect = if slide_spec.layout == "blank" {
-                textbox_rect(457200, 1600200, 8229600, 4525962)
-            } else {
-                textbox_rect(457200, 1600200, 8229600, 4525962)
-            }
-            let sid5: u64 = slide.add_textbox( mut prs, rect5)?
-            slide.set_shape_text( mut prs, sid5.to_u32(), paras_to_tf(all_paras.clone(), 18.0, fg, theme.font_body.clone()))?
+            let rect5: Rect = textbox_rect(457200, 1600200, 8229600, 4525962)
+            let shape5 = build_textbox_shape(sid, default_shape_name("TextBox", sid), rect5.clone(), Fill.None, LineStyle {}, paras_to_tf(all_paras.clone(), 18.0, fg, theme.font_body.clone()))
+            shapes_xml.push(elem_to_string(shape5))
+            sid += 1u32
         }
-        // Table.
         if slide_spec.table is .Some(tbl) {
             let ncols: u64 = tbl.headers.len()
-            let nrows_total: u64 = tbl.rows.len() + 1
+            let nrows_total: u64 = tbl.rows.len() + 1u64
             let (tx, ty, tw, th) = if slide_spec.table_right {
                 (4663440u64, 1600200u64, 4023360u64, 4525962u64)
             } else if slide_spec.layout == "two-column" {
@@ -220,8 +229,6 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             } else {
                 (457200u64, 3000000u64, 8229600u64, 3200000u64)
             }
-            let rect6: Rect = textbox_rect(tx, ty, tw, th)
-            let tid: u64 = slide.add_table( mut prs, nrows_total, ncols, rect6)?
             let col_w: u64 = tw / ncols
             let row_h: u64 = th / nrows_total
             let rows: Vec<Row> = Vec.new<Row>()
@@ -238,15 +245,73 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                 rows.push(Row { height: emu_raw(row_h), cells: cells })
             }
             let widths: Vec<Emu> = Vec.new<Emu>()
-            let wi: u64 = 0
+            let wi: u64 = 0u64
             while wi < ncols {
                 widths.push(emu_raw(col_w))
-                wi = wi + 1
+                wi += 1u64
             }
             let table: Table = Table { col_widths: widths, rows: rows }
-            slide.set_shape_table( mut prs, tid.to_u32(), table)?
+            let shape6 = build_graphic_frame(sid, "Table $sid", textbox_rect(tx, ty, tw, th), "http://schemas.openxmlformats.org/drawingml/2006/table", build_table(table.clone()))
+            shapes_xml.push(elem_to_string(shape6))
+            sid += 1u32
         }
-        // Chart.
+        let slide_rels: Vec<Rel> = Vec.new<Rel>()
+        {
+            let layouts0 = prs.slide_layouts()
+            if !layouts0.is_empty() {
+                let _lr: str = rels_add(mut slide_rels, REL_SLIDE_LAYOUT, relative_target(slide_uri_str.clone(), layouts0[0u64].part_uri.clone()))
+            }
+        }
+        let rels_changed: bool = false
+        if slide_spec.image is .Some(img) {
+            let ix: u64 = if img.x_emu > 0u64 { img.x_emu } else { 457200u64 }
+            let iy: u64 = if img.y_emu > 0u64 { img.y_emu } else { 1600200u64 }
+            let iw: u64 = if img.w_emu > 0u64 { img.w_emu } else { 8229600u64 }
+            let ih: u64 = if img.h_emu > 0u64 { img.h_emu } else { 4525962u64 }
+            let media_uri: str = if use_files && img.file_path != "" {
+                prs.register_file_media(img.file_path.clone(), img.ext.clone())?
+            } else if !img.bytes.is_empty() {
+                let (u, _mime) = embed_image_prs(mut prs, img.bytes.view_of())?
+                u.clone()
+            } else {
+                "".clone()
+            }
+            if media_uri != "" {
+                let rid: str = rels_add(mut slide_rels, REL_IMAGE, relative_target(slide_uri_str.clone(), media_uri.clone()))
+                rels_changed = true
+                let shape7 = build_picture_shape(sid, "Picture $sid", textbox_rect(ix, iy, iw, ih), rid.clone(), .None)
+                shapes_xml.push(elem_to_string(shape7))
+                sid += 1u32
+            }
+        }
+        let bg_hex: str = if slide_spec.bg != "" { slide_spec.bg.clone() } else { theme.bg.clone() }
+        let xml_text: str = tpl_slide_xml()
+        if bg_hex != "" {
+            let bgc: RgbColor = rgb_of(bg_hex.clone(), RgbColor { r: 255, g: 255, b: 255 })
+            let bg_xml: str = "<p:bg><a:solidFill><a:srgbClr val=\"${RgbColor.to_hex(bgc.clone())}\"/></a:solidFill></p:bg>".clone()
+            let anchor: u64 = find_at(xml_text.clone(), "<p:cSld>", 0u64)
+            if anchor != u64.MAX {
+                let cut: u64 = anchor + 8u64
+                let spliced: str = xml_text[0u64..cut].clone()
+                spliced.push(bg_xml.clone())
+                spliced.push(xml_text[cut..xml_text.len()].clone())
+                xml_text = spliced.clone()
+            }
+        }
+        let sp_end: u64 = find_at(xml_text.clone(), "</p:spTree>", 0u64)
+        if sp_end != u64.MAX {
+            let spliced2: str = xml_text[0u64..sp_end].clone()
+            spliced2.push(shapes_xml.clone())
+            spliced2.push(xml_text[sp_end..xml_text.len()].clone())
+            xml_text = spliced2.clone()
+        }
+        opc_put(mut prs.archive, slide_uri_str.clone(), std.bytes.of_str(xml_text.clone()).view_of(), zip.Method.Deflated)?
+        prs.slides[idx].doc = .None
+        prs.slides[idx].dirty = false
+        if rels_changed {
+            opc_save_rels(mut prs.archive, slide_uri_str.clone(), slide_rels.view_of())?
+            rels_changed = false
+        }
         if slide_spec.chart is .Some(chart) {
             let kind: ChartKind = if chart.kind == "pie" {
                 ChartKind.Pie
@@ -258,11 +323,11 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
                 ChartKind.ColumnClustered
             }
             let series: Vec<ChartSeries> = Vec.new<ChartSeries>()
-            let si: u64 = 0
+            let si: u64 = 0u64
             while si < chart.series_names.len() {
                 let vals: Vec<f64> = if si < chart.series_vals.len() { chart.series_vals[si].clone() } else { Vec.new<f64>() }
                 series.push(ChartSeries { name: chart.series_names[si].clone(), values: vals })
-                si = si + 1
+                si += 1u64
             }
             let data: CategoryChartData = CategoryChartData { categories: chart.cats.clone(), series: series }
             let (cx0, cy0, cw0, ch0) = if slide_spec.chart_right {
@@ -270,26 +335,57 @@ priv fn Presentation.apply_spec_inner(move prs: Presentation, spec: DeckSpec, us
             } else {
                 (457200u64, 1800000u64, 8229600u64, 4300000u64)
             }
-            let _cid: u64 = slide.add_chart( mut prs, kind, data, textbox_rect(cx0, cy0, cw0, ch0))?
+            let _cid: u64 = slide.add_chart(mut prs, kind, data, textbox_rect(cx0, cy0, cw0, ch0))?
         }
-        // Image.
-        if slide_spec.image is .Some(img) {
-            let ix: u64 = if img.x_emu > 0 { img.x_emu } else { 457200 }
-            let iy: u64 = if img.y_emu > 0 { img.y_emu } else { 1600200 }
-            let iw: u64 = if img.w_emu > 0 { img.w_emu } else { 8229600 }
-            let ih: u64 = if img.h_emu > 0 { img.h_emu } else { 4525962 }
-            let bytes: Vec<u8> = if use_files && img.file_path != "" {
-                std.sys.Fs.read(img.file_path.clone())?
-            } else {
-                img.bytes.clone()
-            }
-            if !bytes.is_empty() {
-                let _pid: u64 = slide.add_picture( mut prs, bytes.view_of(), textbox_rect(ix, iy, iw, ih))?
-            }
-        }
-        // Notes.
+        // Notes (direct writer: template string splice, no DOM parse).
         if slide_spec.notes != "" {
-            slide.set_notes_text( mut prs, slide_spec.notes.clone())?
+            if slide_spec.chart is .Some(_) {
+                slide_rels = opc_load_rels(prs.archive, slide_uri_str.clone())?
+            }
+            if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
+                opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
+                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml".clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml".clone())?
+                let mrid = prs.pres_rels_add(REL_NOTES_MASTER.clone(), relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))?
+                if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
+                    let lst = XmlElem.new("p:notesMasterIdLst")
+                    let mid = XmlElem.new("p:notesMasterId")
+                    mid.set_attr("r:id", mrid.clone())
+                    lst.append_elem(mid)
+                    prs.pres_doc.root = prs.pres_doc.root.with_child_inserted_after("sldMasterIdLst", lst)
+                    prs.pres_dirty = true
+                }
+            }
+            let n_num: u64 = prs.next_notes_num
+            prs.next_notes_num += 1u64
+            let n_uri: str = "ppt/notesSlides/notesSlide$n_num.xml"
+            let notes_xml: str = tpl_notes_slide()
+            let paras_xml: str = ""
+            for line in slide_spec.notes.split("\n") {
+                if line.trim() != "" {
+                    paras_xml.push("<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1400\"/><a:t>")
+                    paras_xml.push(xml_escape_text(line.clone()))
+                    paras_xml.push("</a:t></a:r></a:p>")
+                }
+            }
+            let seg: str = "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>".clone()
+            let seg_at: u64 = find_at(notes_xml.clone(), seg.clone(), 0u64)
+            if seg_at != u64.MAX {
+                let spliced3: str = notes_xml[0u64..seg_at].clone()
+                spliced3.push(paras_xml.clone())
+                spliced3.push(notes_xml[seg_at + seg.len()..notes_xml.len()].clone())
+                notes_xml = spliced3.clone()
+            }
+            opc_put(mut prs.archive, n_uri.clone(), std.bytes.of_str(notes_xml.clone()).view_of(), zip.Method.Deflated)?
+            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml".clone())?
+            let nrels: Vec<Rel> = Vec.new<Rel>()
+            let _r1 = rels_add(mut nrels, REL_NOTES_MASTER, relative_target(n_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
+            let _r2 = rels_add(mut nrels, REL_SLIDE, relative_target(n_uri.clone(), slide_uri_str.clone()))
+            opc_save_rels(mut prs.archive, n_uri.clone(), nrels.view_of())?
+            let _r3 = rels_add(mut slide_rels, REL_NOTES_SLIDE, relative_target(slide_uri_str.clone(), n_uri.clone()))
+            rels_changed = true
+        }
+        if rels_changed {
+            opc_save_rels(mut prs.archive, slide_uri_str.clone(), slide_rels.view_of())?
         }
     }
     prs

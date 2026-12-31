@@ -613,9 +613,7 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
             if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
                 prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
-                let prels = prs.pres_rels_load()?
-                let mrid = rels_add(mut prels, REL_NOTES_MASTER, relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
-                prs.pres_rels_save(prels.clone())?
+                let mrid = prs.pres_rels_add(REL_NOTES_MASTER.clone(), relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))?
                 if prs.pres_doc.root.find("notesMasterIdLst").is_none() {
                     let lst = XmlElem.new("p:notesMasterIdLst")
                     let mid = XmlElem.new("p:notesMasterId")

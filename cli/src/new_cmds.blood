@@ -178,7 +178,7 @@ priv fn run_new(args: [str], force_check: bool) -> u8 needs { std.sys.Fs, std.sy
     }
     let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
         _ => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed")
+            std.sys.Stdio.eprintln("bppt: build failed")
             return 1u8
         },
     }
@@ -340,32 +340,8 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         i += 1u64
     }
     let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
-        blood_pptx.PptxError.Zip { err } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed zip $err")
-            return 1u8
-        },
-        blood_pptx.PptxError.Image { err } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed image $err")
-            return 1u8
-        },
-        blood_pptx.PptxError.MissingPart { uri } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed missing $uri")
-            return 1u8
-        },
-        blood_pptx.PptxError.InvalidPart { uri, reason } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed invalid $uri: $reason")
-            return 1u8
-        },
-        blood_pptx.PptxError.InvalidArgument { message } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed arg $message")
-            return 1u8
-        },
-        blood_pptx.PptxError.IndexOutOfRange { kind, index, len } => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed index $kind $index/$len")
-            return 1u8
-        },
         _ => {
-            std.sys.Stdio.eprintln("bppt: gen-create build failed other")
+            std.sys.Stdio.eprintln("bppt: gen-create build failed")
             return 1u8
         },
     }

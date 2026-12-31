@@ -587,6 +587,50 @@ pub fn zip_write_file(out_path: str, src_path: str, move parts: Vec<OutPart>) ->
 
 // ---- Presentation streaming open/save (file-backed, bounded RSS) ----
 
+/// Register a media file on disk as `ppt/media/imageN.<ext>` without loading
+/// it into memory: CRC32 + size computed in 64 KiB chunks, deduplicated
+/// against the presentation media index. The part is streamed into the ZIP
+/// at save time (see Presentation.save_streaming).
+pub fn Presentation.register_file_media(mut prs: Presentation, disk_path: str, ext: str) -> str needs { std.sys.Fs } fails { PptxError } {
+    let fsize: u64 = match try { std.sys.Fs.stat(disk_path.clone())?.len } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file not found".clone() } } {
+        v => v,
+    }
+    let crc_state: u32 = 0u32
+    {
+        let fd: std.os.Fd = match try { std.sys.Fs.open(disk_path.clone(), .Read)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file open failed".clone() } } {
+            v => v,
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        let done: u64 = 0u64
+        while done < fsize {
+            let want: u64 = if fsize - done > 65536u64 { 65536u64 } else { fsize - done }
+            chunk.clear()
+            let got: u64 = match try { std.sys.Fs.read_at(fd, done, want, mut chunk)? } catch { _ => fail PptxError.InvalidPart { uri: disk_path.clone(), reason: "media file read failed".clone() } } {
+                v => v,
+            }
+            if got == 0u64 {
+                break
+            }
+            crc_state = std.hash.crc32_from(crc_state, chunk.view_of())
+            done += got
+        }
+    }
+    let key: u64 = ((crc_state.to_u64() << 32u64) | (fsize & 0xFFFFFFFFu64))
+    match prs.media_dedup.lookup(key) {
+        .Some(existing) => existing.clone(),
+        .None => {
+            let clean_ext: str = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext.clone() }
+            let uri: str = "ppt/media/image${prs.next_media_num}.$clean_ext"
+            prs.next_media_num += 1u64
+            prs.media_dedup.insert(key, uri.clone())
+            prs.file_parts.push(OutPart { path: uri.clone(), file_path: disk_path.clone(), bytes: Vec.new<u8>(), stored: true, pass: .None, pass_mem: .None })
+            uri.clone()
+        },
+    }
+}
+
+
 /// Open a deck reading only the ZIP central directory up front: media parts
 /// stay on disk (raw passthrough on save), only small XML parts are loaded.
 pub fn Presentation.open_streaming(path: str) -> Presentation needs { std.sys.Fs } fails { PptxError } {
@@ -633,6 +677,11 @@ pub fn Presentation.save_streaming(mut prs: Presentation, path: str) -> () needs
         if in_archive.lookup(k.clone()) is .None {
             let m = prs.stream_media.lookup(k.clone()) ?? ZipEntryMeta { path: k.clone(), method: 0u32, crc: 0u32, comp_size: 0u64, raw_size: 0u64, local_off: 0u64, data_off: 0u64 }
             parts.push(OutPart { path: k.clone(), bytes: Vec.new<u8>(), stored: m.method == 0u32, pass: .Some(m), pass_mem: .None })
+        }
+    }
+    for fp in prs.file_parts.view_of() {
+        if in_archive.lookup(fp.path.clone()) is .None {
+            parts.push(fp.clone())
         }
     }
     let sorted: Vec<OutPart> = sort_zip_parts(parts)

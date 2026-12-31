@@ -161,7 +161,7 @@ def main():
                     "--out-dir", decks_dir, "--only", ",".join(decks)], check=True)
 
     poi_cp = poi_classpath() if "apache-poi" in tools else None
-    pptxgenjs_ok = os.path.isdir(os.path.join(HERE, "adapters", "node_modules", "pptxgenjs"))
+    pptxgenjs_ok = os.path.isdir(os.path.join(HERE, "node_modules", "pptxgenjs")) or os.path.isdir(os.path.join(HERE, "adapters", "node_modules", "pptxgenjs"))
 
     try:
         pre_runs = subprocess.run([args.bppt, "--version"], capture_output=True, text=True, timeout=30)
@@ -213,7 +213,7 @@ def main():
                             "deck": deck_name, "deck_bytes": deck_bytes, "op": op, "tool": tool,
                             "runs": 0, "median_ms": None, "min_ms": None, "max_ms": None, "iqr_ms": None,
                             "peak_rss_mb": None, "peak_rss_max_mb": None, "output_bytes": 0,
-                            "status": "skip", "error": "pptxgenjs not installed (cd bench/adapters && npm install pptxgenjs)",
+                            "status": "skip", "error": "pptxgenjs not installed (cd bench && npm install)",
                         })
                         continue
                     if "--media" in CREATE_PARAMS[deck_name]:

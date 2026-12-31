@@ -20,7 +20,7 @@ identical across runs):
 
 ```sh
 blood build bppt.main -o bench/.bin/bppt --release   # or BPPT=/path/to/bppt
-cd bench/adapters && npm install pptxgenjs            # optional
+cd bench && npm install pptxgenjs@4.0.1 (pinned in bench/package.json)  # optional
 bash bench/adapters/poi_bench/build.sh                # optional (POI)
 BPPT=$PWD/bench/.bin/bppt python3 bench/run.py --tag v0.2
 python3 bench/run.py --tag smoke --only blood,python --decks std_10,std_1000
