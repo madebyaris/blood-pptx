@@ -142,7 +142,7 @@ pub fn Presentation.new() -> Presentation {
         ct_overrides: Map.new<str, bool>(),
         ct_defaults: Map.new<str, bool>(),
         ct_ready: false,
-        stream_path: "".clone(),
+        stream_path: "",
         stream_media: Map.new<str, ZipEntryMeta>()
     }
 }
@@ -156,7 +156,7 @@ pub fn Presentation.new_with_size(w: Emu, h: Emu) -> Presentation {
 pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } {
     let arch = try { zip.Archive.from_bytes_with(bytes, zip_options_big())? } catch { e => fail PptxError.Zip { err: e } }
     let empty_media: Map<str, ZipEntryMeta> = Map.new<str, ZipEntryMeta>()
-    prs_assemble(move arch, "".clone(), empty_media)?
+    prs_assemble(move arch, "", empty_media)?
 }
 
 pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<str, ZipEntryMeta>) -> Presentation fails { PptxError } {
@@ -310,7 +310,7 @@ priv fn ensure_core_part(mut prs: Presentation) -> () fails { PptxError } {
             opc_save_rels(mut prs.archive, "", rels.view_of())?
         }
     }
-    prs.prs_ensure_override("docProps/core.xml".clone(), "application/vnd.openxmlformats-package.core-properties+xml".clone())?
+    prs.prs_ensure_override("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml")?
 }
 
 pub fn Presentation.to_bytes(mut prs: Presentation) -> Vec<u8> fails { PptxError } {
@@ -493,7 +493,7 @@ pub fn Presentation.add_slide(mut prs: Presentation, layout_index: u64) -> u64 f
         }
     }
     opc_put(mut prs.archive, uri.clone(), doc.to_bytes().view_of(), zip.Method.Deflated)?
-    prs.prs_ensure_override(uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.slide+xml".clone())?
+    prs.prs_ensure_override(uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")?
     let srels = opc_load_rels(prs.archive, uri.clone())?
     let lrid = rels_add(mut srels, REL_SLIDE_LAYOUT, relative_target(uri.clone(), layout_uri))
     let _ = lrid

@@ -122,3 +122,27 @@ blood build --release bppt.main -o bin/bppt
 ## License
 
 MIT (see `LICENSE`). Bundled Carlito fonts are under the SIL Open Font License 1.1 (see `LICENSE-FONTS`). Test fixtures are CC0-1.0 (see `tests/fixtures/SOURCES.md`).
+
+
+## v0.2 — performance, memory, declarative spec
+
+- **Streaming path**: `Presentation.open_streaming(path)` reads only the ZIP
+  central directory (media stays on disk, raw passthrough on save in 64 KiB
+  chunks); `save` delegates to it for streaming decks. A 1,000-slide deck
+  with 400 MB of media runs open/extract/edit/save in ~16 MB RSS
+  (`bench/results/v0.2.json`). See `docs/MEMORY.md`.
+- **Lazy slides + SAX extract**: slide XML parses on first use;
+  `extract_text` streams via `pkg/xml` (no DOM). `opc_find` has index fast
+  paths; part counters, layout list, presentation rels and content-types
+  are cached instead of rescanned/reparsed per mutation.
+- **Declarative spec**: `.deck.md` (primary) and 1:1 `.deck.json` compile to
+  the same `DeckSpec` IR (`Presentation.from_spec` /
+  `from_spec_file`); `bppt new spec.deck.md -o deck.pptx` with `line:col`
+  errors, `--check` and `--json-errors`; output is byte-deterministic.
+  Fluent `DeckBuilder` in `src/builder.blood`. Specs: `examples/quarterly.deck.md`;
+  LLM prompt card: `docs/LLM-PROMPT-CARD.md` (33 lines).
+- **Benchmarks**: `bench/` (gen corpus, runner with `ru_maxrss` RSS,
+  python-pptx/pptxgenjs/Apache POI adapters, results + per-change
+  before/after in `bench/results/CHANGES.md`). Benchmark and interop tools
+  are harness-only (`bench/`, `tools/`) and never runtime dependencies —
+  `tools/check_no_external_deps.py` gates this in CI.

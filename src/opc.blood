@@ -294,7 +294,7 @@ pub fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails {
 pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type: str) -> () fails { PptxError } {
     // Fast path: if the override is already present (the common case when
     // adding many slides), skip the parse/serialize/re-deflate cycle.
-    match opc_get(archive, "[Content_Types].xml".clone())? {
+    match opc_get(archive, "[Content_Types].xml")? {
         .Some(bytes) => {
             let text = std.text.from_utf8_lossy(bytes.view_of())
             if text.contains("PartName=\"/${part_uri}\"") {
@@ -327,7 +327,7 @@ pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type
 }
 
 pub fn opc_ensure_default(mut archive: zip.Archive, ext: str, content_type: str) -> () fails { PptxError } {
-    match opc_get(archive, "[Content_Types].xml".clone())? {
+    match opc_get(archive, "[Content_Types].xml")? {
         .Some(bytes) => {
             let text = std.text.from_utf8_lossy(bytes.view_of())
             if text.contains("Extension=\"${ext}\"") {

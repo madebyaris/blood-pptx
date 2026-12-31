@@ -13,7 +13,7 @@ priv fn lower_ext(s: str) -> str {
             out.push_byte(b)
         }
     }
-    try { out.to_str()? } catch { _ => "".clone() }
+    try { out.to_str()? } catch { _ => "" }
 }
 
 priv fn out_value(args: [str]) -> str {
@@ -21,7 +21,7 @@ priv fn out_value(args: [str]) -> str {
         .Some(v) => v.clone(),
         .None => match flag_value(args, "--out") {
             .Some(v) => v.clone(),
-            .None => "".clone(),
+            .None => "",
         },
     }
 }
@@ -41,7 +41,7 @@ priv fn positional_at(args: [str], idx: u64) -> str {
         }
         i += 1u64
     }
-    "".clone()
+    ""
 }
 
 priv fn spec_line_of(text: str, needle: str) -> (u64, str) {
@@ -52,7 +52,7 @@ priv fn spec_line_of(text: str, needle: str) -> (u64, str) {
             return (i, line.clone())
         }
     }
-    (0u64, "".clone())
+    (0u64, "")
 }
 
 priv fn render_spec_errors(file: str, text: str, errors: Vec<blood_pptx.SpecError>, json_errors: bool) needs { std.sys.Stdio } {
@@ -72,7 +72,7 @@ priv fn render_spec_errors(file: str, text: str, errors: Vec<blood_pptx.SpecErro
     }
     let lines: Vec<str> = text.split("\n")
     for e in errors.view_of() {
-        let src_line: str = "".clone()
+        let src_line: str = ""
         if e.span.line >= 1u64 && e.span.line <= lines.len() {
             src_line = lines[e.span.line - 1u64].clone()
         }
@@ -100,7 +100,7 @@ priv fn resolve_spec_images(spec: blood_pptx.DeckSpec, base_dir: str, spec_text:
                 let (line_no, _lt) = spec_line_of(spec_text.clone(), src.clone())
                 errors.push(blood_pptx.spec_error_new(blood_pptx.SpecErrorCode.MissingImage, line_no, 1u64, si + 1u64, "image not found: $src (resolved: $full)".clone()))
             } else {
-                let ext: str = "".clone()
+                let ext: str = ""
                 let j: u64 = full.len()
                 while j > 0u64 {
                     j -= 1u64
@@ -113,7 +113,7 @@ priv fn resolve_spec_images(spec: blood_pptx.DeckSpec, base_dir: str, spec_text:
                     }
                 }
                 if ext == "jpeg" {
-                    ext = "jpg".clone()
+                    ext = "jpg"
                 }
                 let nimg: blood_pptx.ImageData = img.clone()
                 nimg.file_path = full.clone()
@@ -137,10 +137,10 @@ priv fn run_new(args: [str], force_check: bool) -> u8 needs { std.sys.Fs, std.sy
     }
     let fmt: str = match flag_value(args.clone(), "--format") {
         .Some(v) => v.clone(),
-        .None => "".clone(),
+        .None => "",
     }
     if fmt == "" {
-        fmt = if spec_path.ends_with(".json") { "json".clone() } else { "md".clone() }
+        fmt = if spec_path.ends_with(".json") { "json" } else { "md" }
     }
     let text: str = try { std.sys.Fs.read_text(spec_path.clone())? } catch {
         _ => {
@@ -162,10 +162,10 @@ priv fn run_new(args: [str], force_check: bool) -> u8 needs { std.sys.Fs, std.sy
     }
     let base_dir: str = match flag_value(args.clone(), "--base-dir") {
         .Some(v) => v.clone(),
-        .None => "".clone(),
+        .None => "",
     }
     if base_dir == "" {
-        base_dir = try { std.path.parent(spec_path.clone())? } catch { _ => "".clone() }
+        base_dir = try { std.path.parent(spec_path.clone())? } catch { _ => "" }
     }
     let (spec, img_errors) = resolve_spec_images(spec0.clone(), base_dir.clone(), text.clone())
     if !img_errors.is_empty() {
@@ -303,7 +303,7 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         }
     }
     let spec: blood_pptx.DeckSpec = blood_pptx.deck_spec_new()
-    spec.title = "Bench Deck".clone()
+    spec.title = "Bench Deck"
     let i: u64 = 1u64
     while i <= n {
         let slide: blood_pptx.SlideSpec = blood_pptx.slide_spec_new("title-body")
@@ -318,7 +318,7 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                 slide.paras.push(blood_pptx.ParaSpec { level: 0u64, ordered: false, runs: [blood_pptx.run_plain("Paragraph $p of slide $i with some plain text "), r2.clone(), r3.clone()] })
                 p += 1u64
             }
-            slide.table = .Some(blood_pptx.TableData { headers: ["A".clone(), "B".clone(), "C".clone(), "D".clone(), "E".clone(), "F".clone()], rows: [["1".clone(), "2".clone(), "3".clone(), "4".clone(), "5".clone(), "6".clone()], ["7".clone(), "8".clone(), "9".clone(), "10".clone(), "11".clone(), "12".clone()]] })
+            slide.table = .Some(blood_pptx.TableData { headers: ["A", "B", "C", "D", "E", "F"], rows: [["1", "2", "3", "4", "5", "6"], ["7", "8", "9", "10", "11", "12"]] })
         } else {
             let j: u64 = 1u64
             while j <= 5u64 {
@@ -333,7 +333,7 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
                 std.sys.Stdio.eprintln("bppt: cannot write media temp file")
                 return 1u8
             }
-            slide.image = .Some(blood_pptx.ImageData { source: "".clone(), file_path: disk.clone(), fit: "contain".clone(), bytes: Vec.new<u8>(), ext: "png".clone(), x_emu: 457200u64, y_emu: 1600200u64, w_emu: 8229600u64, h_emu: 4525962u64 })
+            slide.image = .Some(blood_pptx.ImageData { source: "", file_path: disk.clone(), fit: "contain", bytes: Vec.new<u8>(), ext: "png", x_emu: 457200u64, y_emu: 1600200u64, w_emu: 8229600u64, h_emu: 4525962u64 })
         }
         slide.notes = "Generated slide $i notes".clone()
         spec.slides.push(slide.clone())

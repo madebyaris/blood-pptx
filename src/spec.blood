@@ -67,12 +67,12 @@ pub fn deck_layout_index(name: str) -> u64 {
 }
 
 pub fn deck_layout_name(idx: u64) -> str {
-    if idx == 1 { return "title".clone() }
-    if idx == 2 { return "title-body".clone() }
-    if idx == 3 { return "two-column".clone() }
-    if idx == 4 { return "section".clone() }
-    if idx == 5 { return "title-only".clone() }
-    "blank".clone()
+    if idx == 1 { return "title" }
+    if idx == 2 { return "title-body" }
+    if idx == 3 { return "two-column" }
+    if idx == 4 { return "section" }
+    if idx == 5 { return "title-only" }
+    "blank"
 }
 
 pub fn spec_error_new(code: SpecErrorCode, line: u64, col: u64, slide: u64, message: str) -> SpecError {

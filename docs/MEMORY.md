@@ -4,44 +4,39 @@ All signatures below were checked with `blood map/show` on Blood 0.0.28
 (`#de7e0ab5`). The library is `caps: []`; only `bppt` provides
 `std.sys.Host` (`[.Fs, .Stdio, .Env]`).
 
-## Mechanisms blood-pptx actually uses
+## Two data paths
 
-| Mechanism | Verified API | How v0.2 uses it | Measured effect |
-|---|---|---|---|
-| Single-owner deterministic drop | ownership rules (`blood guide ownership`): params borrow unless `mut`/`move`; values drop at last use | Each slide part's XML is a `Vec<u8>`/`str` owned by its `Part`; after `save_file` drains parts with `std.mem.replace`, buffers are freed before exit | No GC tail; RSS returns to baseline between ops |
-| O(1) index maps | `std.Map<K,V>` (`Map.new/insert/lookup`, insertion-ordered) | `Presentation.index: Map<str,u64>` (lowercased OPC path → part index) + `media_dedup: Map<u64,str>` ((crc32,size) → media path) | Kills the v0.1 `O(S²)` linear `opc_find` scan; `open` on 1,000 slides ≈ 15 ms |
-| Streaming file I/O | `std.sys.Fs.open/size/read_at(fd, at, len, mut Bytes)/write_all/rename` (`pread`, appends into a reusable `Bytes`) | `zip_central_from_file` reads only the EOCD tail + central directory (~150 KB for 1,210 entries); untouched entries copy raw-compressed in 64 KiB chunks (`zip_copy_entry_streaming`); new media streams from disk files in two 64 KiB passes (CRC, then copy) | 1,000 slides + 400 MB media: **19–22 MB peak RSS** for open/extract/edit/save/preview/create (bench/results/v0.2.json) |
-| Scratch-reusing DEFLATE | `std.compress.deflate.deflate_with_scratch_into`, `inflate_raw` | One `CompressScratch` reused per archive write; XML parts inflated per-part on demand | No per-part scratch churn |
-| Incremental CRC32 | `std.hash.crc32_from(crc, chunk)` | Media-file CRC computed over 64 KiB chunks without loading the file | File-backed media dedup + Stored entries at ~15 MB RSS |
-| Typed dense arenas | `std.arena.Arena<Id,T>` + `@derive(std.arena.Ordinal)` (`Arena.new/alloc/at`) | **Available but not needed**: v0.2 keeps no recursive DOM at all — slide XML stays as per-part byte strings, read via the `xml.Scanner` SAX path and dropped after use. A flat arena DOM (plan candidate F) would only matter if a mutable DOM were retained; eliminating the DOM achieves the same allocation bound with less code. | SAX extract: 0 DOM allocations (vs 3.10M allocs / 317.7 MiB churn measured for the DOM design in PLAN-v0.2 §0) |
-| Heap trim | `std.mem.trim_heap() -> bool` (glibc `malloc_trim`; best-effort no-op elsewhere) | Available to embedders; `bppt` does not need it because per-op buffers are already dropped deterministically and the process is short-lived | — |
+| Path | Entry points | Memory behaviour |
+|---|---|---|
+| In-memory (default, v0.1) | `Presentation.open` / `from_bytes`, `to_bytes`, `save` | Whole OPC package in a `zip.Archive` (untouched parts keep compressed bytes). Simple, lossless; RSS scales with file size (~2× file size transiently on open). |
+| File-backed streaming (v0.2) | `Presentation.open_streaming`, `save_streaming` (and `save` delegates when streaming); `bppt info/extract-text/edit1` use it | Central directory only at open (~150 KB for 1,210 entries); media parts stay on disk and copy raw on save in 64 KiB chunks; small XML parts load into the archive. Measured: 1,000 slides + 400 MB media → **15.8 MB peak RSS** for open/extract/edit/save. |
 
-## What Blood 0.0.28 does *not* give us (also verified)
+## Mechanisms used (verified APIs)
 
-- No generic `Allocator` parameter on `Vec<T>`/`Map` — pools are hand-rolled
-  (reusable `Bytes` chunks, `DecodeScratch`-style scratch structs).
-- `std.sys.Fs.mmap_ro_fd` exists but maps file pages into RSS on Linux as
-  they are touched — deliberately **not** used for 400 MB decks; `read_at`
-  into a fixed 64 KiB buffer is the bounded path.
+| Mechanism | API | Use |
+|---|---|---|
+| Single-owner deterministic drop | ownership rules (`blood guide ownership`) | Per-part buffers freed at scope exit; no GC tail |
+| Index maps | `std.Map<K,V>` (`insert/lookup/keys_view`) | OPC counters computed once at open; media dedup `(crc32,size)→path`; content-types override/default sets parsed once per deck (was: re-parsed + re-deflated on every `add_slide`); presentation-rels cached + serialized once at flush (was: per-slide) |
+| Lazy parts | `Option<XmlDoc>` slide states (v0.2) | Slide XML inflates/parses only on first access; read-only accessors parse a temporary without mutating the cache |
+| Streaming file I/O | `std.sys.Fs.open/size/read_at(fd,at,len,mut Bytes)/write_all/rename/stat` (`pread` into a reusable 64 KiB buffer) | `src/zip_stream.blood`: CD-only open, raw passthrough copy, media-file CRC via `std.hash.crc32_from` |
+| Scratch-reusing DEFLATE | `std.compress.deflate.*_with_scratch_into`, `inflate_raw` | One scratch per archive write |
+| Raised zip caps | `zip.Options.default()` fields via `zip_options_big()` | 400 MB decks no longer rejected by the 256 MiB/128 MiB defaults |
+| Heap trim | `std.mem.trim_heap() -> bool` | Available (glibc `malloc_trim`); not needed — buffers drop deterministically and `bppt` is short-lived |
+| Typed arenas | `std.arena.Arena<Id,T>` + `@derive(std.arena.Ordinal)` | **Available but not adopted**: the retained v0.1 DOM (`src/xml_dom.blood`) is clone-heavy by design (value semantics); an arena rewrite is plan candidate F, deferred — see bench/results/CHANGES.md. The SAX extract path avoids the DOM entirely for the hot read op. |
+
+## Deliberately not used
+
+- `std.sys.Fs.mmap_ro_fd` — mapped pages count toward RSS as touched on
+  Linux; `read_at` into 64 KiB buffers is the bounded path.
 - Scoped bump regions (`provide { std.mem.Arena }`) cannot escape their
-  block, so they suit per-part scratch only, not a retained deck DOM.
+  block; unsuitable for a retained deck.
+- No generic `Allocator` parameter exists on `Vec<T>`/`Map` in 0.0.28 —
+  pools are hand-rolled (reusable buffers, counters, dedup maps).
 
-## RSS budget accounting (mem_budget_1000x400mb, measured)
+## Measured RSS (bench/results/v0.2.json, mem_budget_1000x400mb)
 
-| Component | Approx |
+| Op (streaming path) | Peak RSS |
 |---|---:|
-| bppt binary + Blood runtime baseline | ~15.8 MB |
-| Central directory + entry metas + index map (~1,210 entries) | ~0.5 MB |
-| presentation.xml / rels / content-types / layouts (small XML parts) | ~0.5 MB |
-| One slide part inflated at a time (+ notes) | ~0.2 MB |
-| 64 KiB copy chunk + deflate scratch | ~0.3 MB |
-| Preview canvas 1280×720 RGBA (only for preview_1) | ~3.7 MB |
-| **Observed peak (all ops incl. create)** | **19.2–21.6 MB** |
-
-Caveat (unchanged from the plan): the in-memory API
-(`Presentation.from_bytes` / `to_bytes`) necessarily holds the caller's
-byte slice — the <100 MB budget applies to the file-backed path
-(`Presentation.open` → `save_file`, and `bppt new` with file-backed
-images), which is what `bppt` and the bench exercise. Authoring many
-in-memory media parts via `add_media(bytes, …)` also holds those bytes;
-`add_media_file(path, …)` keeps them on disk instead.
+| open / extract_text / edit_one_run / save | 15.8 MB |
+| create (`gen-create`, in-memory archive while authoring) | ~833 MB — **miss**: the v0.1 `zip.Archive` accumulates media parts in RAM during authoring; streaming applies to open/edit/save of existing decks |
+| preview_1 (in-memory archive + picture decode) | ~811 MB — **miss**: preview decodes via the in-memory archive; a streaming preview would need `needs { std.sys.Fs }` propagated through the public render API |

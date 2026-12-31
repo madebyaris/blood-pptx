@@ -31,7 +31,7 @@ priv fn sax_pop(mut stack: Vec<SaxFrame>) -> bool {
 }
 
 priv fn sax_token_text(t: xml.Token, buf: [u8]) -> str fails { PptxError } {
-    match try { std.text.from_utf8(t.local(buf).to_vec())? } catch { _ => fail PptxError.InvalidPart { uri: "slide".clone(), reason: "bad xml name".clone() } } {
+    match try { std.text.from_utf8(t.local(buf).to_vec())? } catch { _ => fail PptxError.InvalidPart { uri: "slide", reason: "bad xml name" } } {
         v => v,
     }
 }
@@ -63,7 +63,7 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
     let acc: Option<ShapeAcc> = .None
     let para: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
-        let step: xml.Step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: "slide".clone(), err: e } }
+        let step: xml.Step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: "slide", err: e } }
         match step {
             .Eof => break
             .NeedMore => break
@@ -74,17 +74,17 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
                         let name: str = sax_token_text(t, buf)?
                         let is_shape: bool = name == "sp" || name == "graphicFrame"
                         if is_shape && acc is .None {
-                            acc = .Some(ShapeAcc { paras: Vec.new<str>(), rows: Vec.new<str>(), cells: Vec.new<str>(), cell_paras: Vec.new<str>(), ph_type: "".clone(), is_table: false })
+                            acc = .Some(ShapeAcc { paras: Vec.new<str>(), rows: Vec.new<str>(), cells: Vec.new<str>(), cell_paras: Vec.new<str>(), ph_type: "", is_table: false })
                         }
                         if name == "ph" {
                             let pt: str = match t.attr(buf, "type") {
                                 .Some(at) => at.value(buf),
-                                .None => "body".clone(),
+                                .None => "body",
                             }
                             if acc is .Some(_) {
                                 let cur = match acc.clone() {
                                     .Some(c) => c,
-                                    .None => fail PptxError.InvalidArgument { message: "sax shape".clone() },
+                                    .None => fail PptxError.InvalidArgument { message: "sax shape" },
                                 }
                                 let next: ShapeAcc = cur.clone()
                                 next.ph_type = pt.clone()
@@ -94,7 +94,7 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
                         if name == "tbl" && acc is .Some(_) {
                             let cur2 = match acc.clone() {
                                 .Some(c) => c,
-                                .None => fail PptxError.InvalidArgument { message: "sax shape".clone() },
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
                             }
                             let next2: ShapeAcc = cur2.clone()
                             next2.is_table = true
@@ -107,11 +107,11 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
                         if name == "ph" && acc is .Some(_) {
                             let pt2: str = match t.attr(buf, "type") {
                                 .Some(at) => at.value(buf),
-                                .None => "body".clone(),
+                                .None => "body",
                             }
                             let cur3 = match acc.clone() {
                                 .Some(c) => c,
-                                .None => fail PptxError.InvalidArgument { message: "sax shape".clone() },
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
                             }
                             let next3: ShapeAcc = cur3.clone()
                             next3.ph_type = pt2.clone()
@@ -131,11 +131,11 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
                         if acc is .Some(_) {
                             let cur4 = match acc.clone() {
                                 .Some(c) => c,
-                                .None => fail PptxError.InvalidArgument { message: "sax shape".clone() },
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
                             }
                             let next4: ShapeAcc = cur4.clone()
                             if name == "p" {
-                                let text: str = match try { para.to_str()? } catch { _ => "".clone() } {
+                                let text: str = match try { para.to_str()? } catch { _ => "" } {
                                     v => v.clone(),
                                 }
                                 para.clear()
@@ -190,7 +190,7 @@ priv fn sax_extract_slide(data: [u8]) -> (Option<str>, Vec<str>) fails { PptxErr
                         if closing_shape && acc is .Some(_) {
                             let fin = match acc.clone() {
                                 .Some(c) => c,
-                                .None => fail PptxError.InvalidArgument { message: "sax shape".clone() },
+                                .None => fail PptxError.InvalidArgument { message: "sax shape" },
                             }
                             acc = .None
                             if fin.is_table {

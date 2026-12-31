@@ -85,3 +85,5 @@ jobs:
           bin/bppt preview tests/fixtures/python_pptx_deck.pptx --slide 3 --out previews/fixture3.png --width 640
       - name: Validate with python-pptx and LibreOffice
         run: python3 tools/verify_interop.py gen rt tests/fixtures
+      - name: v0.2 spec interop (bppt new + python-pptx + LibreOffice)
+        run: python3 tools/verify_spec.py --bppt bin/bppt --require-libreoffice

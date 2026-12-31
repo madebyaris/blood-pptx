@@ -330,10 +330,10 @@ pub fn Slide.add_chart(slide: Slide, mut prs: Presentation, kind: ChartKind, dat
     let emb_uri = "ppt/embeddings/Microsoft_Excel_Worksheet$n.xlsx"
     let chart = Chart { kind: kind.clone(), title: .None, data: data.clone(), workbook_uri: .Some(emb_uri.clone()) }
     opc_put(mut prs.archive, chart_uri.clone(), chart.to_doc().to_bytes().view_of(), zip.Method.Deflated)?
-    prs.prs_ensure_override(chart_uri.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml".clone())?
+    prs.prs_ensure_override(chart_uri.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")?
     let xlsx = build_embedded_xlsx(data.clone())
     opc_put(mut prs.archive, emb_uri.clone(), xlsx.view_of(), zip.Method.Deflated)?
-    prs.prs_ensure_override(emb_uri.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml".clone())?
+    prs.prs_ensure_override(emb_uri.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")?
     let crels: Vec<Rel> = Vec.new<Rel>()
     let _crid = rels_add(mut crels, REL_PACKAGE, relative_target(chart_uri.clone(), emb_uri.clone()))
     opc_save_rels(mut prs.archive, chart_uri.clone(), crels.view_of())?
@@ -612,7 +612,7 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
         .None => {
             if !opc_has(prs.archive, "ppt/notesMasters/notesMaster1.xml") {
                 opc_put(mut prs.archive, "ppt/notesMasters/notesMaster1.xml", std.bytes.of_str(tpl_notes_master()).view_of(), zip.Method.Deflated)?
-                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml".clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml".clone())?
+                prs.prs_ensure_override("ppt/notesMasters/notesMaster1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml")?
                 let prels = prs.pres_rels_load()?
                 let mrid = rels_add(mut prels, REL_NOTES_MASTER, relative_target(prs.pres_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
                 prs.pres_rels_save(prels.clone())?
@@ -632,7 +632,7 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
             let new_root = replace_notes_text_in(doc.root.clone(), text.clone())
             let new_doc = XmlDoc { root: new_root, has_decl: true, prolog: Vec.new<str>(), epilog: Vec.new<str>() }
             opc_put(mut prs.archive, n_uri.clone(), new_doc.to_bytes().view_of(), zip.Method.Deflated)?
-            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml".clone())?
+            prs.prs_ensure_override(n_uri.clone(), "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")?
             let nrels: Vec<Rel> = Vec.new<Rel>()
             let _r1 = rels_add(mut nrels, REL_NOTES_MASTER, relative_target(n_uri.clone(), "ppt/notesMasters/notesMaster1.xml"))
             let _r2 = rels_add(mut nrels, REL_SLIDE, relative_target(n_uri.clone(), uri.clone()))

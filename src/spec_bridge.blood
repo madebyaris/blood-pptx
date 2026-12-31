@@ -20,7 +20,7 @@ priv fn runs_to_tf(runs: Vec<RunSpec>, size_pt: f64, def_color: RgbColor, font: 
     let out_runs: Vec<Run> = Vec.new<Run>()
     for r in runs.view_of() {
         let font_style: FontStyle = FontStyle {}
-        font_style.name = .Some(if r.mono { "Consolas".clone() } else { font.clone() })
+        font_style.name = .Some(if r.mono { "Consolas" } else { font.clone() })
         font_style.size_pt = .Some(size_pt)
         if r.bold {
             font_style.bold = .Some(true)
@@ -55,7 +55,7 @@ priv fn paras_to_tf(paras: Vec<ParaSpec>, size_pt: f64, def_color: RgbColor, fon
         let runs: Vec<Run> = Vec.new<Run>()
         for r in para.runs.view_of() {
             let font_style: FontStyle = FontStyle {}
-            font_style.name = .Some(if r.mono { "Consolas".clone() } else { font.clone() })
+            font_style.name = .Some(if r.mono { "Consolas" } else { font.clone() })
             font_style.size_pt = .Some(size_pt)
             if r.bold {
                 font_style.bold = .Some(true)
@@ -75,9 +75,9 @@ priv fn paras_to_tf(paras: Vec<ParaSpec>, size_pt: f64, def_color: RgbColor, fon
         }
         let level_u8: u8 = if para.level > 255 { 255u8 } else { para.level.to_u8() }
         let bullet: BulletStyle = if para.ordered {
-            BulletStyle.AutoNum { scheme: "arabicParenR".clone(), start_at: 1u32 }
+            BulletStyle.AutoNum { scheme: "arabicParenR", start_at: 1u32 }
         } else {
-            BulletStyle.Char { ch: "•".clone() }
+            BulletStyle.Char { ch: "•" }
         }
         paragraphs.push(Paragraph { runs: runs, alignment: .None, level: level_u8, bullet: bullet, space_before_pt: .None, space_after_pt: .None })
     }
