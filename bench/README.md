@@ -6,7 +6,7 @@ Apache POI live here and never in the shipped library/CLI).
 ## Corpus
 
 `gen_decks.py` generates deterministic decks into `bench/.decks/` (gitignored)
-using `bppt gen-create` (fixed ZIP timestamps + LCG media, so bytes are
+using `bppt-bench gen-create` (bench/bench_cli; fixed ZIP timestamps + LCG media, so bytes are
 identical across runs):
 
 | Deck | Slides | Profile |
@@ -20,9 +20,10 @@ identical across runs):
 
 ```sh
 blood build bppt.main -o bench/.bin/bppt --release   # or BPPT=/path/to/bppt
+blood build --release bppt_bench.main -o bench/.bin/bppt-bench   # harness-only bench commands
 cd bench && npm install pptxgenjs@4.0.1 (pinned in bench/package.json)  # optional
 bash bench/adapters/poi_bench/build.sh                # optional (POI)
-BPPT=$PWD/bench/.bin/bppt python3 bench/run.py --tag v0.2
+BPPT=$PWD/bench/.bin/bppt BPPT_BENCH=$PWD/bench/.bin/bppt-bench python3 bench/run.py --tag v0.2
 python3 bench/run.py --tag smoke --only blood,python --decks std_10,std_1000
 ```
 
