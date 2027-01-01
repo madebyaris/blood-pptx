@@ -168,6 +168,27 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
 }
 
 pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<str, ZipEntryMeta>) -> Presentation fails { PptxError } {
+    let seen_names: Map<str, bool> = Map.new<str, bool>()
+    for e in zip.Archive.entries(arch) {
+        if !zip_entry_name_ok(e.path.clone()) {
+            fail PptxError.InvalidPart { uri: e.path.clone(), reason: "unsafe zip entry name" }
+        }
+        let k: str = std.text.ascii_lower_str(e.path.clone())
+        if seen_names.lookup(k.clone()).is_some() {
+            fail PptxError.InvalidPart { uri: e.path.clone(), reason: "duplicate zip entry name" }
+        }
+        seen_names.insert(k.clone(), true)
+    }
+    for (spath, _) in stream_media.entries() {
+        if !zip_entry_name_ok(spath.clone()) {
+            fail PptxError.InvalidPart { uri: spath.clone(), reason: "unsafe zip entry name" }
+        }
+        let k2: str = std.text.ascii_lower_str(spath.clone())
+        if seen_names.lookup(k2.clone()).is_some() {
+            fail PptxError.InvalidPart { uri: spath.clone(), reason: "duplicate zip entry name" }
+        }
+        seen_names.insert(k2.clone(), true)
+    }
     let root_rels = opc_load_rels(arch, "")?
     let pres_uri: str = "ppt/presentation.xml"
     match rel_find_by_type(root_rels.view_of(), REL_OFFICE_DOCUMENT) {

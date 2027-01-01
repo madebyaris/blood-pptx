@@ -209,6 +209,8 @@ priv fn collect_attrs(token: xml.Token, buf: [u8], mut out: Vec<XmlAttr>) {
 priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
     let toks: Vec<FlatTok> = Vec.new<FlatTok>()
     let depth: u64 = 0
+    let token_count: u64 = 0
+    let attr_count: u64 = 0
     let scanner = xml.Scanner.new()
     scanner.push(data)
     scanner.finish()
@@ -216,6 +218,10 @@ priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
         let step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: part.clone(), err: e } }
         match step {
             .Token { token } => {
+                token_count = token_count + 1u64
+                if token_count > 1000000u64 {
+                    fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds token budget" }
+                }
                 let buf = scanner.buffer()
                 match token.kind {
                     .Declaration => toks.push(FlatTok { kind: .Decl, name: "", attrs: Vec.new<XmlAttr>(), text: std.text.from_utf8_lossy(token.qualified(buf)) }),
@@ -228,6 +234,10 @@ priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
                         }
                         let attrs: Vec<XmlAttr> = Vec.new<XmlAttr>()
                         collect_attrs(token, buf, mut attrs)
+                        attr_count = attr_count + attrs.len()
+                        if attr_count > 1000000u64 {
+                            fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds attribute budget" }
+                        }
                         toks.push(FlatTok {
                             kind: if token.kind is .EmptyTag { .Empty } else { .Start },
                             name: std.text.from_utf8_lossy(token.qualified(buf)),

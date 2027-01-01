@@ -36,7 +36,8 @@ priv fn embed_image(mut archive: zip.Archive, bytes: [u8]) -> (str, str) fails {
     for e in zip.Archive.entries(archive) {
         if e.path.starts_with("ppt/media/") {
             if e.crc32 == crc && e.uncompressed_size == size && found == "" {
-                // CRC32+size can collide: compare actual bytes before reusing.
+                // CRC32+size can collide; the single-uri index keeps one
+                // candidate, so scan ALL entries for a byte-equal part.
                 match opc_get(archive, e.path.clone())? {
                     .Some(cur) => {
                         if std.bytes.eq(cur.view_of(), bytes) {
@@ -86,23 +87,41 @@ priv fn embed_image_prs(mut prs: Presentation, bytes: [u8]) -> (str, str) fails 
     let key: u64 = ((crc.to_u64() << 32u64) | (size & 0xFFFFFFFFu64))
     match prs.media_dedup.lookup(key) {
         .Some(existing) => {
-            // Verify byte-equality when the existing part is archive-resident.
-            // Stream/file-backed parts are verified by register_file_media,
-            // the Fs-holding entry point; here they fall back to CRC+size.
+            // Verify byte-equality. Stream/file-backed parts (opc_get None)
+            // cannot be verified here, so they are NOT reused on CRC+size
+            // alone: scan the archive for a byte-equal part instead.
             let same: bool = match opc_get(prs.archive, existing.clone())? {
                 .Some(cur) => std.bytes.eq(cur.view_of(), bytes)
-                .None => true
+                .None => false
             }
             if same {
                 prs.prs_ensure_default(ext.clone(), mime.clone())?
                 (existing.clone(), mime)
             } else {
-                let uri = "ppt/media/image${prs.next_media_num}.$ext"
-                prs.next_media_num += 1u64
-                opc_put(mut prs.archive, uri.clone(), bytes, media_method(header.format.clone()))?
-                prs.media_dedup.insert(key, uri.clone())
-                prs.prs_ensure_default(ext.clone(), mime.clone())?
-                (uri, mime)
+                let found: str = ""
+                for e in zip.Archive.entries(prs.archive) {
+                    if e.path.starts_with("ppt/media/") && e.crc32 == crc && e.uncompressed_size == size {
+                        match opc_get(prs.archive, e.path.clone())? {
+                            .Some(cur) => {
+                                if std.bytes.eq(cur.view_of(), bytes) {
+                                    found = e.path.clone()
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if found != "" {
+                    prs.prs_ensure_default(ext.clone(), mime.clone())?
+                    (found.clone(), mime)
+                } else {
+                    let uri = "ppt/media/image${prs.next_media_num}.$ext"
+                    prs.next_media_num += 1u64
+                    opc_put(mut prs.archive, uri.clone(), bytes, media_method(header.format.clone()))?
+                    prs.media_dedup.insert(key, uri.clone())
+                    prs.prs_ensure_default(ext.clone(), mime.clone())?
+                    (uri, mime)
+                }
             }
         }
         .None => {

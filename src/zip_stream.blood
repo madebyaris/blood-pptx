@@ -138,8 +138,9 @@ priv fn zip_read_central(data: [u8]) -> Vec<ZipEntryMeta> fails { ZipError } {
         let name_bytes: [u8] = data[p + 46..p + 46 + nlen]
         let path: str = try { std.text.from_utf8(name_bytes.to_vec())? } catch { std.Malformed { .. } => fail .BadZip }
         if !zip_entry_name_ok(path.clone()) { fail .BadZip }
-        if seen.lookup(path.clone()).is_some() { fail .BadZip }
-        seen.insert(path.clone(), true)
+        let dup_key: str = std.text.ascii_lower_str(path.clone())
+        if seen.lookup(dup_key.clone()).is_some() { fail .BadZip }
+        seen.insert(dup_key.clone(), true)
         // ZIP64 extra field (id 0x0001): raw, comp, offset in order for 0xFFFFFFFF fields.
         let e: u64 = p + 46 + nlen
         let eend: u64 = e + elen
@@ -391,8 +392,9 @@ priv fn parse_cd_slice(cd: [u8], count: u64) -> Vec<ZipEntryMeta> fails { ZipErr
         if !zip_range_ok(p, entry_len, cd.len()) { fail .BadZip }
         let path: str = try { std.text.from_utf8(cd[p + 46..p + 46 + nlen].to_vec())? } catch { std.Malformed { .. } => fail .BadZip }
         if !zip_entry_name_ok(path.clone()) { fail .BadZip }
-        if seen.lookup(path.clone()).is_some() { fail .BadZip }
-        seen.insert(path.clone(), true)
+        let dup_key: str = std.text.ascii_lower_str(path.clone())
+        if seen.lookup(dup_key.clone()).is_some() { fail .BadZip }
+        seen.insert(dup_key.clone(), true)
         let e: u64 = p + 46 + nlen
         let eend: u64 = e + elen
         while e + 4 <= eend {
@@ -720,19 +722,25 @@ priv fn stream_entry_matches_file(stream_path: str, meta: ZipEntryMeta, disk_pat
 /// Byte-exact check for a dedup hit: CRC32+size alone can collide, so the
 /// candidate file is compared against the existing part's actual bytes
 /// (archive-resident, file-backed, or stream-backed) before reuse.
-priv fn existing_media_matches_file(prs: Presentation, uri: str, disk_path: str) -> bool needs { std.sys.Fs } {
-    match try { opc_get(prs.archive, uri.clone())? } catch { _ => .None } {
-        .Some(bytes) => {
-            let same = try { file_bytes_equal(disk_path.clone(), bytes.view_of())? } catch { _ => false }
-            return same
-        }
-        .None => {}
-    }
+priv fn existing_media_matches_file(prs: Presentation, uri: str, disk_path: str, fsize: u64) -> bool needs { std.sys.Fs } {
+    // File-backed candidates compare streaming (bounded) at any size.
     for fp in prs.file_parts.view_of() {
         if fp.path.clone() == uri && fp.file_path != "" {
             let same = try { two_files_equal(fp.file_path.clone(), disk_path.clone())? } catch { _ => false }
             return same
         }
+    }
+    // Archive/stream candidates would be fully inflated to compare; above
+    // 64 MiB skip that verification (dedup miss) to keep memory bounded.
+    if fsize > 67108864u64 {
+        return false
+    }
+    let same_archive = match try { opc_get(prs.archive, uri.clone())? } catch { _ => .None } {
+        .Some(bytes) => try { file_bytes_equal(disk_path.clone(), bytes.view_of())? } catch { _ => false },
+        .None => false
+    }
+    if same_archive {
+        return true
     }
     match prs.stream_media.lookup(uri.clone()) {
         .Some(meta) => stream_entry_matches_file(prs.stream_path.clone(), meta, disk_path.clone()),
@@ -769,32 +777,53 @@ pub fn Presentation.register_file_media(mut prs: Presentation, disk_path: str, e
             done += got
         }
     }
-    let key: u64 = ((crc_state.to_u64() << 32u64) | (fsize & 0xFFFFFFFFu64))
+    let crc32_val: u32 = crc_state
+    let key: u64 = ((crc32_val.to_u64() << 32u64) | (fsize & 0xFFFFFFFFu64))
     let reuse: str = match prs.media_dedup.lookup(key) {
-        .Some(existing) => if existing_media_matches_file(prs, existing.clone(), disk_path.clone()) { existing.clone() } else { "" }
+        .Some(existing) => if existing_media_matches_file(prs, existing.clone(), disk_path.clone(), fsize) { existing.clone() } else { "" }
         .None => ""
     }
     if reuse != "" {
         return reuse
     }
-    match prs.media_dedup.lookup(key) {
-        .Some(_) => {
-            let clean_ext2: str = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext.clone() }
-            let uri2: str = "ppt/media/image${prs.next_media_num}.$clean_ext2"
-            prs.next_media_num += 1u64
-            prs.media_dedup.insert(key, uri2.clone())
-            prs.file_parts.push(OutPart { path: uri2.clone(), file_path: disk_path.clone(), bytes: Vec.new<u8>(), stored: true, pass: .None, pass_mem: .None })
-            uri2.clone()
+    // The dedup index holds one URI per CRC+size key; on collisions an
+    // earlier part is shadowed there. Scan every media candidate and
+    // byte-compare before registering a duplicate part.
+    let scan_hit: str = ""
+    for e in zip.Archive.entries(prs.archive) {
+        if scan_hit == "" && e.path.starts_with("ppt/media/") && e.crc32 == crc32_val && e.uncompressed_size == fsize {
+            if existing_media_matches_file(prs, e.path.clone(), disk_path.clone(), fsize) {
+                scan_hit = e.path.clone()
+            }
         }
-        .None => {
-            let clean_ext: str = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext.clone() }
-            let uri: str = "ppt/media/image${prs.next_media_num}.$clean_ext"
-            prs.next_media_num += 1u64
-            prs.media_dedup.insert(key, uri.clone())
-            prs.file_parts.push(OutPart { path: uri.clone(), file_path: disk_path.clone(), bytes: Vec.new<u8>(), stored: true, pass: .None, pass_mem: .None })
-            uri.clone()
-        },
     }
+    if scan_hit == "" {
+        for fp in prs.file_parts.view_of() {
+            if scan_hit == "" && fp.path.starts_with("ppt/media/") && fp.file_path != "" {
+                if existing_media_matches_file(prs, fp.path.clone(), disk_path.clone(), fsize) {
+                    scan_hit = fp.path.clone()
+                }
+            }
+        }
+    }
+    if scan_hit == "" {
+        for (spath, smeta) in prs.stream_media.entries() {
+            if scan_hit == "" && smeta.raw_size == fsize && smeta.crc == crc32_val {
+                if existing_media_matches_file(prs, spath.clone(), disk_path.clone(), fsize) {
+                    scan_hit = spath.clone()
+                }
+            }
+        }
+    }
+    if scan_hit != "" {
+        return scan_hit
+    }
+    let clean_ext: str = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext.clone() }
+    let uri: str = "ppt/media/image${prs.next_media_num}.$clean_ext"
+    prs.next_media_num += 1u64
+    prs.media_dedup.insert(key, uri.clone())
+    prs.file_parts.push(OutPart { path: uri.clone(), file_path: disk_path.clone(), bytes: Vec.new<u8>(), stored: true, pass: .None, pass_mem: .None })
+    uri.clone()
 }
 
 

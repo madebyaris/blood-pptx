@@ -112,3 +112,14 @@ test "preview oversized dimensions rejected" {
     } catch { _ => false }
     assert !huge
 }
+
+test "preview derived height overflow rejected" {
+    let prs = blood_pptx.Presentation.new()
+    prs.add_slide(0u64)?
+    prs.set_slide_size(blood_pptx.Emu { raw: 1 }, blood_pptx.Emu { raw: 10000000000 })
+    let wrapped = try {
+        let _s = render_slide_svg(prs, 0u64, small_opts(1280u32))?
+        true
+    } catch { _ => false }
+    assert !wrapped
+}

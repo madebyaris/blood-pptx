@@ -78,3 +78,19 @@ test "xml deep nesting rejected" {
     } catch { _ => false }
     assert !ok
 }
+
+test "xml token budget rejects million-element part" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<r>")
+    let i: u64 = 0
+    while i < 1100000u64 {
+        b.push_str("<a/>")
+        i = i + 1u64
+    }
+    b.push_str("</r>")
+    let ok = try {
+        let _d = XmlDoc.parse(b.view_of())?
+        true
+    } catch { _ => false }
+    assert !ok
+}

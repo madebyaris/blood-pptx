@@ -57,13 +57,16 @@ priv fn make_one_zip(name: str, method: u64) -> Vec<u8> {
     b.into_vec()
 }
 
-priv fn make_two_same_zip(name: str) -> Vec<u8> {
+priv fn make_two_names_zip(name1: str, name2: str) -> Vec<u8> {
     let data = std.bytes.of_str("hi")
     let crc = std.hash.crc32(data.view_of()).to_u64()
-    let nb = std.bytes.of_str(name)
+    let nb1 = std.bytes.of_str(name1)
+    let nb2 = std.bytes.of_str(name2)
     let b = std.bytes.Bytes.new()
-    let second_off: u64 = 30u64 + nb.len() + 2u64
-    for _rep in 0u64..2u64 {
+    let second_off: u64 = 30u64 + nb1.len() + 2u64
+    let i: u64 = 0
+    while i < 2u64 {
+        let nb = if i == 0u64 { nb1.clone() } else { nb2.clone() }
         zput32(mut b, 0x04034b50u64)
         zput16(mut b, 20u64)
         zput16(mut b, 0x800u64)
@@ -77,9 +80,10 @@ priv fn make_two_same_zip(name: str) -> Vec<u8> {
         zput16(mut b, 0u64)
         b.push_bytes(nb.view_of())
         b.push_bytes(data.view_of())
+        i = i + 1u64
     }
     let cd_off = b.len()
-    for rep_off in [0u64, second_off] {
+    for (nb, rep_off) in [(nb1.clone(), 0u64), (nb2.clone(), second_off)] {
         zput32(mut b, 0x02014b50u64)
         zput16(mut b, 20u64)
         zput16(mut b, 20u64)
@@ -111,6 +115,9 @@ priv fn make_two_same_zip(name: str) -> Vec<u8> {
     b.into_vec()
 }
 
+priv fn make_two_same_zip(name: str) -> Vec<u8> {
+    make_two_names_zip(name.clone(), name.clone())
+}
 priv fn find_cd(bytes: [u8]) -> u64 {
     let i: u64 = 0
     while i + 3u64 < bytes.len() {
@@ -153,6 +160,11 @@ test "zip unsupported method rejected" {
 
 test "zip duplicate entry rejected" {
     let bytes = make_two_same_zip("dup.xml")
+    assert central_fails(bytes.view_of())
+}
+
+test "zip case-differing duplicate entry rejected" {
+    let bytes = make_two_names_zip("A.xml", "a.xml")
     assert central_fails(bytes.view_of())
 }
 
