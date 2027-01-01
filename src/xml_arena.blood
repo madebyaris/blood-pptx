@@ -703,8 +703,8 @@ priv fn starts_with_xml_pi(buf: [u8], start: u64, end: u64) -> bool {
 
 /// Parse one XML part into an `ArenaDoc`, taking ownership of `data` (BOM stripped).
 pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { PptxError } {
-    if data.len() > 4294967295u64 {
-        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 4 GiB span limit" }
+    if data.len() > 67108864u64 {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 64 MiB limit" }
     }
     let src: Vec<u8> = Vec.new<u8>()
     if data.len() >= 3u64 && data.view_of()[0] == 0xEFu8 && data.view_of()[1] == 0xBBu8 && data.view_of()[2] == 0xBFu8 {
@@ -807,6 +807,9 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
                             link_attr(mut doc, id, aid)
                         }
                         if is_start {
+                            if stack.len() >= 256u64 {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "xml nesting exceeds 256 levels" }
+                            }
                             stack.push(id)
                         }
                     }

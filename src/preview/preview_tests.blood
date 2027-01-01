@@ -90,3 +90,25 @@ test "preview slide out of range" {
     } catch { _ => false }
     assert !ok
 }
+
+test "preview oversized dimensions rejected" {
+    let prs = blood_pptx.Presentation.new()
+    prs.add_slide(0u64)?
+    let wide = try {
+        let _s = render_slide_svg(prs, 0u64, small_opts(200000u32))?
+        true
+    } catch { _ => false }
+    assert !wide
+    let tall_opts = PreviewOptions { width_px: 1280u32, height_px: .Some(20000u32), background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+    let tall = try {
+        let _s2 = render_slide_svg(prs, 0u64, tall_opts)?
+        true
+    } catch { _ => false }
+    assert !tall
+    let huge_opts = PreviewOptions { width_px: 16384u32, height_px: .Some(16384u32), background: blood_pptx.RgbColor { r: 255, g: 255, b: 255 }, outlines_in_svg: false }
+    let huge = try {
+        let _s3 = render_slide_svg(prs, 0u64, huge_opts)?
+        true
+    } catch { _ => false }
+    assert !huge
+}

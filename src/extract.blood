@@ -41,7 +41,7 @@ priv fn slide_xml_bytes(prs: Presentation, index: u64) -> Vec<u8> fails { PptxEr
         .Some(doc) => doc.to_bytes(),
         .None => {
             let uri = prs.slides[index].uri.clone()
-            match opc_get(prs.archive, uri.clone())? {
+            match opc_get_xml(prs.archive, uri.clone())? {
                 .Some(bytes) => bytes,
                 .None => fail PptxError.MissingPart { uri: uri },
             }

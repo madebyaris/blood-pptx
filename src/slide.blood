@@ -21,7 +21,7 @@ priv fn slide_doc(prs: Presentation, index: u64) -> ArenaDoc fails { PptxError }
         .Some(d) => d,
         .None => {
             let uri = prs.slides[index].uri.clone()
-            match opc_get(prs.archive, uri.clone())? {
+            match opc_get_xml(prs.archive, uri.clone())? {
                 .Some(bytes) => ArenaDoc.parse_part(bytes, uri.clone())?,
                 .None => fail PptxError.MissingPart { uri: uri.clone() }
             }
@@ -38,7 +38,7 @@ priv fn take_slide_doc(mut prs: Presentation, index: u64) -> ArenaDoc fails { Pp
         .Some(d) => d,
         .None => {
             let uri = prs.slides[index].uri.clone()
-            match opc_get(prs.archive, uri.clone())? {
+            match opc_get_xml(prs.archive, uri.clone())? {
                 .Some(bytes) => ArenaDoc.parse_part(bytes, uri.clone())?,
                 .None => fail PptxError.MissingPart { uri: uri.clone() }
             }
@@ -550,7 +550,7 @@ pub fn Slide.background_color(slide: Slide, prs: Presentation) -> Option<RgbColo
     match rel_find_by_type(rels.view_of(), REL_SLIDE_LAYOUT) {
         .Some(r) => {
             let l_uri = resolve_target(uri.clone(), r.target.clone())
-            match opc_get(prs.archive, l_uri.clone())? {
+            match opc_get_xml(prs.archive, l_uri.clone())? {
                 .Some(bytes) => {
                     let ldoc = XmlDoc.parse_part(bytes.view_of(), l_uri.clone())?
                     match bg_color_in(ldoc.clone()) {
@@ -561,7 +561,7 @@ pub fn Slide.background_color(slide: Slide, prs: Presentation) -> Option<RgbColo
                     match rel_find_by_type(lrels.view_of(), REL_SLIDE_MASTER) {
                         .Some(mr) => {
                             let m_uri = resolve_target(l_uri.clone(), mr.target.clone())
-                            match opc_get(prs.archive, m_uri.clone())? {
+                            match opc_get_xml(prs.archive, m_uri.clone())? {
                                 .Some(mb) => {
                                     let mdoc = XmlDoc.parse_part(mb.view_of(), m_uri.clone())?
                                     bg_color_in(mdoc.clone())
@@ -705,7 +705,7 @@ priv fn replace_notes_text_in(e: XmlElem, text: str) -> XmlElem {
 pub fn Slide.notes_text(slide: Slide, prs: Presentation) -> Option<str> fails { PptxError } {
     let uri = slide_uri(prs, slide.index)?
     match notes_uri_for(prs, uri.clone())? {
-        .Some(n_uri) => match opc_get(prs.archive, n_uri.clone())? {
+        .Some(n_uri) => match opc_get_xml(prs.archive, n_uri.clone())? {
             .Some(bytes) => {
                 let doc = XmlDoc.parse_part(bytes.view_of(), n_uri.clone())?
                 notes_text_in_doc(doc.clone())
@@ -720,7 +720,7 @@ pub fn Slide.set_notes_text(slide: Slide, mut prs: Presentation, text: str) -> (
     let uri = slide_uri(prs, slide.index)?
     match notes_uri_for(prs, uri.clone())? {
         .Some(n_uri) => {
-            match opc_get(prs.archive, n_uri.clone())? {
+            match opc_get_xml(prs.archive, n_uri.clone())? {
                 .Some(bytes) => {
                     let doc = XmlDoc.parse_part(bytes.view_of(), n_uri.clone())?
                     let new_root = replace_notes_text_in(doc.root.clone(), text.clone())

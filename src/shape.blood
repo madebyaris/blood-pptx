@@ -486,7 +486,7 @@ priv fn parse_graphic_frame(e: XmlElem, sid: u32, sname: str, rect: Rect, rels: 
         }
         let chart: Option<Chart> = .None
         if !chart_uri.is_empty() {
-            match opc_get(archive, chart_uri.clone())? {
+            match opc_get_xml(archive, chart_uri.clone())? {
                 .Some(bytes) => {
                     match try { Chart.parse_doc(XmlDoc.parse_part(bytes.view_of(), chart_uri.clone())?) } catch { _ => .None } {
                         .Some(c) => chart = .Some(c),

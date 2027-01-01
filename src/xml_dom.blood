@@ -208,6 +208,7 @@ priv fn collect_attrs(token: xml.Token, buf: [u8], mut out: Vec<XmlAttr>) {
 
 priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
     let toks: Vec<FlatTok> = Vec.new<FlatTok>()
+    let depth: u64 = 0
     let scanner = xml.Scanner.new()
     scanner.push(data)
     scanner.finish()
@@ -219,6 +220,12 @@ priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
                 match token.kind {
                     .Declaration => toks.push(FlatTok { kind: .Decl, name: "", attrs: Vec.new<XmlAttr>(), text: std.text.from_utf8_lossy(token.qualified(buf)) }),
                     .StartTag | .EmptyTag => {
+                        if token.kind is .StartTag {
+                            depth = depth + 1u64
+                            if depth > 256u64 {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "xml nesting exceeds 256 levels" }
+                            }
+                        }
                         let attrs: Vec<XmlAttr> = Vec.new<XmlAttr>()
                         collect_attrs(token, buf, mut attrs)
                         toks.push(FlatTok {
@@ -228,7 +235,10 @@ priv fn tokenize(data: [u8], part: str) -> Vec<FlatTok> fails { PptxError } {
                             text: ""
                         })
                     }
-                    .EndTag => toks.push(FlatTok { kind: .End, name: std.text.from_utf8_lossy(token.qualified(buf)), attrs: Vec.new<XmlAttr>(), text: "" }),
+                    .EndTag => {
+                        if depth > 0u64 { depth = depth - 1u64 }
+                        toks.push(FlatTok { kind: .End, name: std.text.from_utf8_lossy(token.qualified(buf)), attrs: Vec.new<XmlAttr>(), text: "" })
+                    }
                     .Text => toks.push(FlatTok { kind: .Text, name: "", attrs: Vec.new<XmlAttr>(), text: xml.decode(token.content(buf)) }),
                     .Comment | .Cdata => toks.push(FlatTok { kind: .Raw, name: "", attrs: Vec.new<XmlAttr>(), text: std.text.from_utf8_lossy(buf[token.start..token.end]) }),
                     .Pi => {
@@ -293,6 +303,9 @@ pub fn XmlDoc.parse(data: [u8]) -> XmlDoc fails { PptxError } {
 }
 
 pub fn XmlDoc.parse_part(data: [u8], part: str) -> XmlDoc fails { PptxError } {
+    if data.len() > 67108864u64 {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 64 MiB limit" }
+    }
     let src: [u8] = data
     if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
         src = data[3..]

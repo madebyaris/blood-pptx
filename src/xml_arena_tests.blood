@@ -97,3 +97,22 @@ test "arena fixture-like slide roundtrip" {
     let out = doc.to_bytes()
     assert out.view_of().eq(std.bytes.of_str(src))
 }
+
+test "arena deep nesting rejected" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 300u64 {
+        b.push_str("<a>")
+        i = i + 1u64
+    }
+    let j: u64 = 0
+    while j < 300u64 {
+        b.push_str("</a>")
+        j = j + 1u64
+    }
+    let ok = try {
+        let _d = ArenaDoc.parse_part_bytes(b.view_of(), "x")?
+        true
+    } catch { _ => false }
+    assert !ok
+}
