@@ -139,7 +139,7 @@ Slide numbers in the CLI are 1-based. `preview` infers PNG/SVG from `--out` when
 
 ## Preview support & gaps
 
-Supported: solid slide backgrounds (slide → layout → master fallback), core autoshapes (rect, rounded rect, ellipse, triangle, diamond, arrows, lines/connectors) with solid fill/stroke, text frames (wrap, margins, alignment, bullets/numbering, size, RGB color, bold via Carlito Bold, synthetic italic skew, underline), embedded raster pictures (PNG/JPEG/GIF/BMP/WebP…) with `a:srcRect` crop in Z-order, group shapes, tables (fills, borders, merged cells, cell text), basic bar/column/line/pie charts.
+Supported: solid slide backgrounds (slide → layout → master fallback), core autoshapes (rect, rounded rect, ellipse, triangle, diamond, arrows, lines/connectors) with solid fill/stroke, text frames (wrap, margins, alignment, bullets/numbering, size, RGB color, bold via BloodPreviewSans Bold, synthetic italic skew, underline), embedded raster pictures (PNG/JPEG/GIF/BMP/WebP…) with `a:srcRect` crop in Z-order, group shapes, tables (fills, borders, merged cells, cell text), basic bar/column/line/pie charts.
 
 Known gaps (rendered as fallback or skipped, never fatal):
 

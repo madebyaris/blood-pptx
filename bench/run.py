@@ -178,8 +178,10 @@ def main():
             except Exception:
                 return "unavailable"
 
+        bench_version = _ver([getattr(args, "bppt_bench", args.bppt), "--version"]) if hasattr(args, "bppt_bench") else blood_version
         toolchains = {
             "blood_pptx_cli": blood_version,
+            "blood_pptx_bench_cli": bench_version,
             "python": _ver([sys.executable, "--version"]),
             "node": _ver(["node", "--version"]),
             "java": _ver(["java", "-version"]),

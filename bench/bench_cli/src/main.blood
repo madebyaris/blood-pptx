@@ -154,18 +154,50 @@ priv fn bench_png(seed: u64, target: u64) -> Vec<u8> {
     try { image.png_encode(img)? } catch { _ => Vec.new<u8>() }
 }
 
-priv fn parse_u64_flag(args: [str], name: str, fallback: u64) -> u64 {
+// None means the flag was present but malformed (not a plain unsigned
+// integer). Absent flag yields the fallback. Callers must reject None
+// instead of silently benchmarking the wrong workload.
+priv fn parse_u64_flag(args: [str], name: str, fallback: u64) -> Option<u64> {
     match flag_value(args, name.clone()) {
-        .Some(v) => try { std.num.parse_u64(v.clone())? } catch { _ => fallback },
-        .None => fallback,
+        .Some(v) => {
+            let parsed: u64 = 0u64
+            let ok: bool = false
+            try { parsed = std.num.parse_u64(v.clone())?; ok = true } catch { _ => {} }
+            if ok { .Some(parsed.clone()) } else { .None }
+        },
+        .None => .Some(fallback),
+    }
+}
+
+priv fn cleanup_media_dir(dir: str, created: bool) needs { std.sys.Fs } {
+    if created {
+        let _rm: bool = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
     }
 }
 
 priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let output: str = positional_at(args.clone(), 0u64)
-    let n: u64 = parse_u64_flag(args.clone(), "--slides", 10u64)
-    let media_count: u64 = parse_u64_flag(args.clone(), "--media", 0u64)
-    let media_bytes: u64 = parse_u64_flag(args.clone(), "--media-bytes", 2097152u64)
+    let n: u64 = match parse_u64_flag(args.clone(), "--slides", 10u64) {
+        .Some(v) => v.clone(),
+        .None => {
+            std.sys.Stdio.eprintln("bppt-bench: --slides value must be an unsigned integer")
+            return 2u8
+        },
+    }
+    let media_count: u64 = match parse_u64_flag(args.clone(), "--media", 0u64) {
+        .Some(v) => v.clone(),
+        .None => {
+            std.sys.Stdio.eprintln("bppt-bench: --media value must be an unsigned integer")
+            return 2u8
+        },
+    }
+    let media_bytes: u64 = match parse_u64_flag(args.clone(), "--media-bytes", 2097152u64) {
+        .Some(v) => v.clone(),
+        .None => {
+            std.sys.Stdio.eprintln("bppt-bench: --media-bytes value must be an unsigned integer")
+            return 2u8
+        },
+    }
     let text_heavy: bool = has_flag(args.clone(), "--text-heavy")
     if output == "" || n == 0u64 {
         std.sys.Stdio.eprintln("usage: bppt-bench gen-create <out.pptx> --slides N [--media M] [--media-bytes B] [--text-heavy]")
@@ -179,12 +211,18 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         media_dir = "$output.media-tmp$dir_attempt".clone()
         dir_taken = try { std.sys.Fs.exists(media_dir.clone())? } catch { _ => false }
     }
+    if dir_taken {
+        std.sys.Stdio.eprintln("bppt-bench: no free media temp dir name; refusing to reuse or delete an existing directory")
+        return 1u8
+    }
+    let created_media_dir: bool = false
     if media_count > 0u64 {
         let mk: bool = try { std.sys.Fs.make_dir_all(media_dir.clone())?; true } catch { _ => false }
         if !mk {
             std.sys.Stdio.eprintln("bppt-bench: cannot create media temp dir")
             return 1u8
         }
+        created_media_dir = true
     }
     let spec: blood_pptx.DeckSpec = blood_pptx.deck_spec_new()
     spec.title = "Bench Deck"
@@ -214,6 +252,7 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             let disk: str = "$media_dir/image$i.png"
             let wrote: bool = try { std.sys.Fs.write(disk.clone(), bench_png(i * 7919u64, media_bytes))?; true } catch { _ => false }
             if !wrote {
+                cleanup_media_dir(media_dir.clone(), created_media_dir)
                 std.sys.Stdio.eprintln("bppt-bench: cannot write media temp file")
                 return 1u8
             }
@@ -225,20 +264,20 @@ priv fn run_gen_create(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     }
     let prs: blood_pptx.Presentation = try { blood_pptx.Presentation.from_spec_file(spec.clone())? } catch {
         _ => {
+            cleanup_media_dir(media_dir.clone(), created_media_dir)
             std.sys.Stdio.eprintln("bppt-bench: gen-create build failed")
             return 1u8
         },
     }
     let saved: bool = try { prs.save(output.clone())?; true } catch {
         _ => {
+            cleanup_media_dir(media_dir.clone(), created_media_dir)
             std.sys.Stdio.eprintln("bppt-bench: gen-create save failed")
             return 1u8
         },
     }
     let _ = saved
-    if media_count > 0u64 {
-        let _rm: bool = try { std.sys.Fs.remove_tree(media_dir.clone())?; true } catch { _ => false }
-    }
+    cleanup_media_dir(media_dir.clone(), created_media_dir)
     0u8
 }
 
@@ -259,6 +298,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if cmd.clone() == "gen-create" {
         return run_gen_create(rest)
+    }
+    if cmd.clone() == "--version" || cmd.clone() == "-V" {
+        std.sys.Stdio.write_out("bppt-bench ${blood_pptx.version()}\n") ?? ()
+        return 0u8
     }
     if cmd.clone() == "--help" || cmd.clone() == "-h" || cmd.clone() == "help" {
         std.sys.Stdio.eprintln("usage: bppt-bench edit1 <deck.pptx> <new-text> -o <out.pptx> | edit1-nosave <deck.pptx> <new-text> | gen-create <out.pptx> --slides N")
