@@ -4,12 +4,15 @@
 ![Pure Blood](https://img.shields.io/badge/runtime-100%25%20pure%20Blood-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-Pure-Blood PowerPoint (`.pptx` / PresentationML) library for the [Blood](https://github.com/anomalyco/blood) language (v0.0.28): **create, read, edit, lossless round-trip, and preview** files, with an API modeled on python-pptx. Also ships the `bppt` command-line tool.
+Pure-Blood PowerPoint (`.pptx` / PresentationML) library for the [Blood](https://github.com/anomalyco/blood) language (v0.0.30): **create, read, edit, lossless round-trip, and preview** files, with an API modeled on python-pptx. Also ships the `bppt` command-line tool.
+
+> Blood is pre-alpha. This library is not production-ready — see [SECURITY.md](SECURITY.md) for supported versions and how to report vulnerabilities.
 
 ```blood
-let mut prs = blood_pptx.Presentation.new()
+let prs = blood_pptx.Presentation.new()
 let s = prs.add_slide(0u64)?
 let slide = prs.slide(s)?
+let rect = blood_pptx.Rect.from_inches(1.0, 1.0, 4.0, 1.0)
 let id = slide.add_textbox(mut prs, rect)?
 slide.set_shape_text(mut prs, id.to_u32(), blood_pptx.TextFrame.plain("Hello"))?
 prs.save("deck.pptx")?
@@ -68,19 +71,19 @@ LLM prompt card: [`docs/LLM-PROMPT-CARD.md`](docs/LLM-PROMPT-CARD.md) (33 lines)
 | `xml` | Bounded XML 1.0 scanner with spans/entity decoding/escaping; the lossless DOM in `src/xml_dom.blood` is built on it |
 | `image` | PNG/JPEG/GIF/WebP/BMP probing (`inspect`), decoding/resampling pictures for preview, PNG encoding (`png_encode`) |
 | `svg` | Analytic anti-aliased RGBA8 rasterizer for vector shapes, tables, charts, and glyph outlines (transitively uses `color` + `xml`) |
-| `text.font` | Pure-Blood TrueType (`glyf`) parser: glyph metrics, kerning, outlines for preview text with the bundled Carlito font |
+| `text.font` | Pure-Blood TrueType (`glyf`) parser: glyph metrics, kerning, outlines for preview text with the bundled BloodPreviewSans font (renamed Carlito subset) |
 
-- Preview rendering (rasterization, text layout/outlines, PNG encoding) is pure Blood. Text uses bundled **Carlito** Regular & Bold (SIL OFL 1.1, metric-compatible with Calibri; subset to Latin + common punctuation — see `LICENSE-FONTS` and `tools/gen_font_data.py`).
+- Preview rendering (rasterization, text layout/outlines, PNG encoding) is pure Blood. Text uses bundled **BloodPreviewSans** Regular & Bold — renamed derivative subsets of Carlito (SIL OFL 1.1, metric-compatible with Calibri; renamed because "Carlito" is a Reserved Font Name; subset to Latin + common punctuation — see `LICENSE-FONTS` and `tools/gen_font_data.py`).
 - python-pptx and LibreOffice are used **only** in the test harness and CI (`tools/verify_interop.py`, `tools/gen_fixtures.py`) to check that output files open in real Office engines. They are never runtime dependencies.
 - `tools/check_no_external_deps.py` is a CI gate that fails if `package.blood` gains a non-std/non-Anomaly dependency, if a manifest mentions FFI/`.Process`, or if shipped source uses `extern service`, `@export`/`@c_fn`/`@indirect`/`@objc`, `std.os.Libc`, `std.ffi`, `std.Unsafe`, or `std.sys.Process`. Run it with `--self-test` to prove it rejects deliberately bad cases.
 
 ## Installation
 
 ```sh
-blood pkg add github:madebyaris/blood-pptx@v0.1.0
+blood pkg add github:madebyaris/blood-pptx@v0.2.0 --name blood_pptx --caps .Fs
 ```
 
-Requires Blood 0.0.28 (`toolchain: "0.0.28"` is pinned in `workspace.blood`).
+Requires Blood 0.0.30 (`toolchain: "0.0.30"` is pinned in `workspace.blood`). The `--name` is needed because the repository folder is `blood-pptx` while the package is `blood_pptx`; `--caps .Fs` grants the file access `open`/`save` need. This exact snippet is compiled in CI via `examples/src/readme_quickstart.blood`.
 
 ## API
 
@@ -117,6 +120,9 @@ bppt info deck.pptx [--json]
 bppt extract-text deck.pptx [--slide N] [--notes] [--format text|markdown|json]
 bppt preview deck.pptx --slide N --out slide.png [--width 1280] [--format png|svg]
 bppt replace-text deck.pptx --find OLD --replace NEW --out out.pptx [--slide N]
+bppt new <spec.deck.md|spec.deck.json> -o <out.pptx> [--format md|json] [--base-dir DIR] [--check] [--json-errors]
+bppt check <spec.deck.md|spec.deck.json> [--base-dir DIR]
+bppt --version
 ```
 
 Slide numbers in the CLI are 1-based. `preview` infers PNG/SVG from `--out` when `--format` is omitted.
@@ -129,6 +135,7 @@ Slide numbers in the CLI are 1-based. `preview` infers PNG/SVG from `--out` when
 - `edit_roundtrip` — opens a deck, replaces text, saves, re-opens and lists text
 - `extract_text` — prints all slide text and notes
 - `render_preview` — renders one slide to PNG
+- `readme_quickstart` — the exact snippet from the top of this README (compiled in CI)
 
 ## Preview support & gaps
 
@@ -136,7 +143,7 @@ Supported: solid slide backgrounds (slide → layout → master fallback), core 
 
 Known gaps (rendered as fallback or skipped, never fatal):
 
-- Theme fonts and theme colors are approximated (all fonts map to bundled Carlito; scheme colors use the standard Office theme mapping); characters outside the bundled Latin subset render blank.
+- Theme fonts and theme colors are approximated (all fonts map to bundled BloodPreviewSans; scheme colors use the standard Office theme mapping); characters outside the bundled Latin subset render blank.
 - No CJK/RTL/Arabic/Indic shaping or emoji (no GSUB/GPOS in `pkg/text/font`); no vertical/WordArt/3D text.
 - Radial/picture/pattern fills, dashed strokes on closed shapes, shadows/glows/bevels, image rotation/clipping masks, EMF/WMF/SVG pictures, SmartArt, OLE, media, transitions/animations are not rendered (parts are preserved losslessly on round-trip).
 - Complex preset geometries beyond the core set fall back to their bounding box; chart rendering is a simple vector plot (no axis titles/legends styling).
@@ -149,19 +156,19 @@ python3 tools/check_no_external_deps.py --self-test
 blood build --release bppt.main -o bin/bppt
 ```
 
-- Unit tests per module (`*_tests.blood`, 38 tests) cover units, the XML DOM, OPC, presentation/slide ops, shapes/text, media/tables/charts, extract/replace, and preview (SVG structure + PNG pixel checks for shapes, text, tables, charts).
+- Unit tests per module (`*_tests.blood`, 61 tests) cover units, the XML DOM, OPC, presentation/slide ops, shapes/text, media/tables/charts, extract/replace, and preview (SVG structure + PNG pixel checks for shapes, text, tables, charts).
 - Fixtures in `tests/fixtures/` (see `SOURCES.md` for provenance/licensing): a python-pptx-authored deck with injected unknown parts, and a LibreOffice-written conversion of it. PowerPoint/Keynote/Google Slides fixtures are not bundled — see `SOURCES.md` for why and what covers that gap instead.
 - `tools/verify_interop.py` (harness only) opens generated/round-tripped decks with python-pptx and converts them with `libreoffice --headless --convert-to pdf`, asserting page counts and unknown-part preservation. CI runs all of this on every PR.
 
 ## Development notes
 
-- `tools/gen_font_data.py` regenerates `src/preview/font_data.blood` from Carlito TTFs (Google Fonts) subset with fontTools; `tools/gen_fixtures.py` regenerates the test fixtures.
-- Blood 0.0.28 has no formatter yet (`blood fmt` reports “formatting is not implemented yet”); `blood lint` is the style gate (`blood-lint.json` allows the clone-heavy value-DOM idioms documented there).
-- Implementation corrections vs. the original plan (toolchain field placement, signature order, `let mut` removal, `.len()` methods, `<?xml?>` scanning as a Pi token, CLI `.Env` capability, slide-handle ownership shape) are recorded in the appendix of `PLAN.md`.
+- `tools/gen_font_data.py` regenerates `src/preview/font_data.blood` from Carlito TTFs (Google Fonts), renamed to BloodPreviewSans and subset with fontTools; `tools/gen_fixtures.py` regenerates the test fixtures.
+- Blood 0.0.30 has no formatter yet (`blood fmt` reports “formatting is not implemented yet”); `blood lint` is the style gate (`blood-lint.json` allows the clone-heavy value-DOM idioms documented there).
+- Implementation corrections vs. the original plan (toolchain field placement, signature order, `let mut` removal, `.len()` methods, `<?xml?>` scanning as a Pi token, CLI `.Env` capability, slide-handle ownership shape) are recorded in the appendix of `docs/PLAN.md`.
 
 ## License
 
-MIT (see `LICENSE`). Bundled Carlito fonts are under the SIL Open Font License 1.1 (see `LICENSE-FONTS`). Test fixtures are CC0-1.0 (see `tests/fixtures/SOURCES.md`).
+MIT (see `LICENSE`). Bundled BloodPreviewSans fonts (renamed Carlito subsets) are under the SIL Open Font License 1.1 (see `LICENSE-FONTS`). Test fixtures are CC0-1.0 (see `tests/fixtures/SOURCES.md`). Security policy: see `SECURITY.md`.
 
 
 ## Performance
@@ -239,6 +246,12 @@ conversion in `Slide.shapes` (arena-native readers are future work). Details:
 - Blood 0.0.28 (`#de7e0ab5`); all tools built `--release`.
 - Median of 5 runs per cell (3 for decks over 50 MB), plus 1 warmup;
   peak RSS = median `ru_maxrss` via `os.wait4` in isolated child processes.
+- Times are whole-process wall times, including interpreter/runtime startup
+  (Python, Node and JVM startup for the comparison tools; process start for
+  `bppt`/`bppt-bench`). blood-pptx "open" is `bppt info` and
+  `edit_one_run`/`save`/`create` go through the harness-only `bppt-bench`
+  (`bench/bench_cli`), so cross-tool comparisons include each tool's
+  launch overhead.
 - Tool versions: python-pptx 1.0.2, pptxgenjs 4.0.1, Apache POI 5.3.0,
   Python 3.12.3, Node v24.24.0, Java 21.0.13.1 (OpenJDK).
 - Commit measured: `cdfe498` (2026-12-31). Raw data:

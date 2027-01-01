@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   policy-check:
@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           mkdir -p "$HOME/blood-bin"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | tar xz -C "$HOME/blood-bin"
@@ -46,6 +46,10 @@ jobs:
           blood build --release bppt.main -o bin/bppt
       - name: Build create_deck example (release)
         run: blood build --release blood_pptx_examples.create_deck.main -o bin/create_deck
+      - name: Build README quickstart example (release)
+        run: blood build --release blood_pptx_examples.readme_quickstart.main -o bin/readme_quickstart
+      - name: Build bppt-bench harness (release)
+        run: blood build --release bppt_bench.main -o bin/bppt-bench
 
   interop-test:
     name: python-pptx + LibreOffice interop (test harness only)
@@ -53,7 +57,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           mkdir -p "$HOME/blood-bin"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | tar xz -C "$HOME/blood-bin"
@@ -87,3 +91,34 @@ jobs:
         run: python3 tools/verify_interop.py gen rt tests/fixtures
       - name: v0.2 spec interop (bppt new + python-pptx + LibreOffice)
         run: python3 tools/verify_spec.py --bppt bin/bppt --require-libreoffice
+
+  consumer-test:
+    name: Fresh consumer installs package and runs quickstart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          mkdir -p "$HOME/blood-bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | tar xz -C "$HOME/blood-bin"
+          echo "$HOME/blood-bin" >> "$GITHUB_PATH"
+      - name: Create consumer project, add blood_pptx, run quickstart
+        run: |
+          git tag v0.2.0
+          consumer="$(mktemp -d)"
+          mkdir -p "$consumer/src"
+          cp examples/src/readme_quickstart.blood "$consumer/src/main.blood"
+          sed -i 's/^namespace .*/namespace consumer_check/' "$consumer/src/main.blood"
+          cat > "$consumer/package.blood" <<'PKG'
+          Package {
+              name: "consumer_check"
+              entry: "consumer_check.main"
+              caps: [.Fs, .Stdio, .Env]
+              deps: []
+          }
+          PKG
+          cd "$consumer"
+          blood pkg add "file://$GITHUB_WORKSPACE" --tag v0.2.0 --name blood_pptx --caps .Fs
+          blood run consumer_check.main -- deck.pptx
+          test -s deck.pptx
+          ls -la deck.pptx
