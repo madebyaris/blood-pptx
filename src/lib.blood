@@ -7,11 +7,7 @@ namespace blood_pptx
 /// untouched ZIP entry byte-for-byte, and unknown XML elements inside edited
 /// parts are preserved (see `README.md` for the full API table and the
 /// preview support matrix).
-///
-/// ```blood
-/// let prs = Presentation.new()
-/// prs.add_slide_new(0)?
-/// ```
+/// Blood is pre-alpha; this library is not production-ready.
 pub fn version() -> str {
-    "0.1.0"
+    "0.2.0"
 }

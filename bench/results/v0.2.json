@@ -17,7 +17,7 @@
     "poi_classpath_ready": true,
     "pptxgenjs_ready": true
   },
-  "bppt": "/agent/repos/blood-pptx/bench/.bin/bppt",
+  "bppt": "bench/.bin/bppt",
   "cases": [
     {
       "deck": "std_10",

@@ -104,7 +104,7 @@ pub fn relative_target(source_uri: str, target_uri: str) -> str {
 }
 
 /// Case-insensitive exact entry lookup (OPC part URIs are case-insensitive).
-pub fn opc_find(archive: zip.Archive, path: str) -> Option<str> {
+priv fn opc_find(archive: zip.Archive, path: str) -> Option<str> {
     // Fast paths: exact and leading-slash-trimmed hits via the archive's own
     // index lookup (no per-entry clone/lowercase). Falls back to the linear
     // case-insensitive scan for non-canonical casing.
@@ -136,7 +136,7 @@ pub fn opc_find(archive: zip.Archive, path: str) -> Option<str> {
 
 /// Raised zip limits for whole-archive handling (400 MB+ decks). The default
 /// caps (256 MiB archive / 128 MiB inflated) reject them outright.
-pub fn zip_options_big() -> zip.Options {
+priv fn zip_options_big() -> zip.Options {
     let o = zip.Options.default()
     o.max_entries = 262144u64
     o.max_archive_bytes = 4294967296u64
@@ -150,14 +150,31 @@ pub fn opc_has(archive: zip.Archive, path: str) -> bool {
     opc_find(archive, path).is_some()
 }
 
-pub fn opc_get(archive: zip.Archive, path: str) -> Option<Vec<u8>> fails { PptxError } {
+priv fn opc_get_opts(archive: zip.Archive, path: str, opts: zip.Options) -> Option<Vec<u8>> fails { PptxError } {
     match opc_find(archive, path) {
         .Some(actual) => {
-            let bytes = try { zip.Archive.bytes(archive, actual.clone(), zip_options_big())? } catch { e => fail PptxError.Zip { err: e } }
+            let bytes = try { zip.Archive.bytes(archive, actual.clone(), opts)? } catch { e => fail PptxError.Zip { err: e } }
             .Some(bytes)
         }
         .None => .None
     }
+}
+
+pub fn opc_get(archive: zip.Archive, path: str) -> Option<Vec<u8>> fails { PptxError } {
+    opc_get_opts(archive, path, zip_options_big())?
+}
+
+/// XML parts are capped at 64 MiB inflated (vs 1 GiB for media/binary parts):
+/// a deck whose slide XML inflates past this is rejected, not parsed.
+priv fn zip_options_xml() -> zip.Options {
+    let o = zip_options_big()
+    o.max_entry_bytes = 67108864u64
+    o.max_inflate_bytes = 67108864u64
+    o
+}
+
+priv fn opc_get_xml(archive: zip.Archive, path: str) -> Option<Vec<u8>> fails { PptxError } {
+    opc_get_opts(archive, path, zip_options_xml())?
 }
 
 pub fn opc_put(mut archive: zip.Archive, path: str, plain: [u8], method: zip.Method) -> () fails { PptxError } {
@@ -183,7 +200,7 @@ pub fn opc_entries(archive: zip.Archive) -> Vec<zip.Entry> {
 pub fn opc_load_rels(archive: zip.Archive, source_uri: str) -> Vec<Rel> fails { PptxError } {
     let out: Vec<Rel> = Vec.new<Rel>()
     let rp = rels_path_for(source_uri.clone())
-    match opc_get(archive, rp.clone())? {
+    match opc_get_xml(archive, rp.clone())? {
         .Some(bytes) => {
             let doc = ArenaDoc.parse_part(bytes, rp.clone())?
             for child in arena_children(doc, doc.root) {
@@ -231,7 +248,7 @@ pub fn rels_add(mut rels: Vec<Rel>, typ: str, target: str) -> str {
     }
 }
 
-pub fn rels_has_id(rels: [Rel], id: str) -> bool {
+priv fn rels_has_id(rels: [Rel], id: str) -> bool {
     for r in rels {
         if r.id == id {
             return true
@@ -259,7 +276,7 @@ pub fn rel_find_by_type(rels: [Rel], typ: str) -> Option<Rel> {
 }
 
 priv fn ct_load(archive: zip.Archive) -> ArenaDoc fails { PptxError } {
-    match opc_get(archive, "[Content_Types].xml")? {
+    match opc_get_xml(archive, "[Content_Types].xml")? {
         .Some(bytes) => ArenaDoc.parse_part(bytes, "[Content_Types].xml")?,
         .None => fail PptxError.MissingPart { uri: "[Content_Types].xml" }
     }
@@ -267,7 +284,7 @@ priv fn ct_load(archive: zip.Archive) -> ArenaDoc fails { PptxError } {
 
 /// Parse [Content_Types].xml once into (overrides by PartName, defaults by
 /// Extension) lookup sets for cached ensure operations.
-pub fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails { PptxError } {
+priv fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails { PptxError } {
     let ov: Map<str, bool> = Map.new<str, bool>()
     let de: Map<str, bool> = Map.new<str, bool>()
     let doc = ct_load(archive)?
@@ -283,10 +300,10 @@ pub fn ct_sets(archive: zip.Archive) -> (Map<str, bool>, Map<str, bool>) fails {
     (ov, de)
 }
 
-pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type: str) -> () fails { PptxError } {
+priv fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type: str) -> () fails { PptxError } {
     // Fast path: if the override is already present (the common case when
     // adding many slides), skip the parse/serialize/re-deflate cycle.
-    match opc_get(archive, "[Content_Types].xml")? {
+    match opc_get_xml(archive, "[Content_Types].xml")? {
         .Some(bytes) => {
             let text = std.text.from_utf8_lossy(bytes.view_of())
             if text.contains("PartName=\"/${part_uri}\"") {
@@ -310,7 +327,7 @@ pub fn opc_ensure_override(mut archive: zip.Archive, part_uri: str, content_type
 }
 
 pub fn opc_ensure_default(mut archive: zip.Archive, ext: str, content_type: str) -> () fails { PptxError } {
-    match opc_get(archive, "[Content_Types].xml")? {
+    match opc_get_xml(archive, "[Content_Types].xml")? {
         .Some(bytes) => {
             let text = std.text.from_utf8_lossy(bytes.view_of())
             if text.contains("Extension=\"${ext}\"") {

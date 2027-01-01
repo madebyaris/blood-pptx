@@ -3,7 +3,7 @@
 > **Target repository:** `madebyaris/blood-pptx` (MIT License)
 > **Blood toolchain baseline:** `blood 0.0.28` (`#de7e0ab5`, store vintage `#b6a0044a`, upstream commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`)
 > **Date:** 2026-12-31
-> **Status:** Planning only (no package code written yet)
+> **Status:** Implemented (v0.1 shipped; v0.2.0 code complete, unreleased — see CHANGELOG.md)
 
 ---
 

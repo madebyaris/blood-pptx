@@ -1,6 +1,6 @@
 namespace blood_pptx
 
-pub fn media_ext_mime(format: image.Format) -> (str, str) {
+priv fn media_ext_mime(format: image.Format) -> (str, str) {
     match format {
         .Png => ("png", "image/png"),
         .Jpeg => ("jpg", "image/jpeg"),
@@ -14,7 +14,7 @@ pub fn media_ext_mime(format: image.Format) -> (str, str) {
     }
 }
 
-pub fn media_method(format: image.Format) -> zip.Method {
+priv fn media_method(format: image.Format) -> zip.Method {
     match format {
         .Png => zip.Method.Stored,
         .Jpeg => zip.Method.Stored,
@@ -26,7 +26,7 @@ pub fn media_method(format: image.Format) -> zip.Method {
 
 /// Embed image bytes under `ppt/media/`, deduplicating by CRC32 + size.
 /// Returns `(part_uri, mime)`.
-pub fn embed_image(mut archive: zip.Archive, bytes: [u8]) -> (str, str) fails { PptxError } {
+priv fn embed_image(mut archive: zip.Archive, bytes: [u8]) -> (str, str) fails { PptxError } {
     let header = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail PptxError.Image { err: e } }
     let (ext, mime) = media_ext_mime(header.format.clone())
     let crc = std.hash.crc32(bytes)
@@ -36,7 +36,16 @@ pub fn embed_image(mut archive: zip.Archive, bytes: [u8]) -> (str, str) fails { 
     for e in zip.Archive.entries(archive) {
         if e.path.starts_with("ppt/media/") {
             if e.crc32 == crc && e.uncompressed_size == size && found == "" {
-                found = e.path.clone()
+                // CRC32+size can collide; the single-uri index keeps one
+                // candidate, so scan ALL entries for a byte-equal part.
+                match opc_get(archive, e.path.clone())? {
+                    .Some(cur) => {
+                        if std.bytes.eq(cur.view_of(), bytes) {
+                            found = e.path.clone()
+                        }
+                    }
+                    .None => {}
+                }
             }
             let n = media_number(e.path.clone())
             if n > max_n {
@@ -70,7 +79,7 @@ priv fn media_number(path: str) -> u64 {
 
 /// Dedup-aware embed used by `Slide.add_picture`: consults the presentation's
 /// media dedup index + counter instead of rescanning every ZIP entry.
-pub fn embed_image_prs(mut prs: Presentation, bytes: [u8]) -> (str, str) fails { PptxError } {
+priv fn embed_image_prs(mut prs: Presentation, bytes: [u8]) -> (str, str) fails { PptxError } {
     let header = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail PptxError.Image { err: e } }
     let (ext, mime) = media_ext_mime(header.format.clone())
     let crc = std.hash.crc32(bytes)
@@ -78,8 +87,42 @@ pub fn embed_image_prs(mut prs: Presentation, bytes: [u8]) -> (str, str) fails {
     let key: u64 = ((crc.to_u64() << 32u64) | (size & 0xFFFFFFFFu64))
     match prs.media_dedup.lookup(key) {
         .Some(existing) => {
-            prs.prs_ensure_default(ext.clone(), mime.clone())?
-            (existing.clone(), mime)
+            // Verify byte-equality. Stream/file-backed parts (opc_get None)
+            // cannot be verified here, so they are NOT reused on CRC+size
+            // alone: scan the archive for a byte-equal part instead.
+            let same: bool = match opc_get(prs.archive, existing.clone())? {
+                .Some(cur) => std.bytes.eq(cur.view_of(), bytes)
+                .None => false
+            }
+            if same {
+                prs.prs_ensure_default(ext.clone(), mime.clone())?
+                (existing.clone(), mime)
+            } else {
+                let found: str = ""
+                for e in zip.Archive.entries(prs.archive) {
+                    if e.path.starts_with("ppt/media/") && e.crc32 == crc && e.uncompressed_size == size {
+                        match opc_get(prs.archive, e.path.clone())? {
+                            .Some(cur) => {
+                                if std.bytes.eq(cur.view_of(), bytes) {
+                                    found = e.path.clone()
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if found != "" {
+                    prs.prs_ensure_default(ext.clone(), mime.clone())?
+                    (found.clone(), mime)
+                } else {
+                    let uri = "ppt/media/image${prs.next_media_num}.$ext"
+                    prs.next_media_num += 1u64
+                    opc_put(mut prs.archive, uri.clone(), bytes, media_method(header.format.clone()))?
+                    prs.media_dedup.insert(key, uri.clone())
+                    prs.prs_ensure_default(ext.clone(), mime.clone())?
+                    (uri, mime)
+                }
+            }
         }
         .None => {
             let uri = "ppt/media/image${prs.next_media_num}.$ext"
@@ -93,7 +136,7 @@ pub fn embed_image_prs(mut prs: Presentation, bytes: [u8]) -> (str, str) fails {
 }
 
 /// Native pixel size of an inspectable image, in EMU at 96 DPI.
-pub fn image_native_size(bytes: [u8]) -> Option<(Emu, Emu)> fails { PptxError } {
+priv fn image_native_size(bytes: [u8]) -> Option<(Emu, Emu)> fails { PptxError } {
     let header = try { image.inspect(bytes, image.Caps.default())? } catch { e => fail PptxError.Image { err: e } }
     .Some((Emu.from_px(header.w), Emu.from_px(header.h)))
 }

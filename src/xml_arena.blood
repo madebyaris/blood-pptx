@@ -701,10 +701,13 @@ priv fn starts_with_xml_pi(buf: [u8], start: u64, end: u64) -> bool {
     c == 32u8 || c == 9u8 || c == 0x0Au8 || c == 0x0Du8 || c == 63u8
 }
 
+const MAX_ARENA_NODES: u64 = 1000000
+const MAX_ARENA_ATTRS: u64 = 1000000
+
 /// Parse one XML part into an `ArenaDoc`, taking ownership of `data` (BOM stripped).
 pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { PptxError } {
-    if data.len() > 4294967295u64 {
-        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 4 GiB span limit" }
+    if data.len() > 67108864u64 {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 64 MiB limit" }
     }
     let src: Vec<u8> = Vec.new<u8>()
     if data.len() >= 3u64 && data.view_of()[0] == 0xEFu8 && data.view_of()[1] == 0xBBu8 && data.view_of()[2] == 0xBFu8 {
@@ -712,8 +715,8 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
     } else {
         src = move data
     }
-    let est_nodes = src.len() / 16u64 + 16u64
-    let est_attrs = src.len() / 24u64 + 16u64
+    let est_nodes = if src.len() / 16u64 + 16u64 > MAX_ARENA_NODES + 16u64 { MAX_ARENA_NODES + 16u64 } else { src.len() / 16u64 + 16u64 }
+    let est_attrs = if src.len() / 24u64 + 16u64 > MAX_ARENA_ATTRS + 16u64 { MAX_ARENA_ATTRS + 16u64 } else { src.len() / 24u64 + 16u64 }
     let doc = ArenaDoc {
         source: move src,
         nodes: std.arena.Arena.with_capacity<NodeId, ArenaNode>(est_nodes),
@@ -735,6 +738,9 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
         let step = try { scanner.next()? } catch { e => fail PptxError.Xml { part: part.clone(), err: e } }
         match step {
             .Token { token } => {
+                if doc.nodes.len() > MAX_ARENA_NODES || doc.attrs.len() > MAX_ARENA_ATTRS {
+                    fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds arena node/attribute budget" }
+                }
                 let buf = scanner.buffer()
                 match token.kind {
                     .Declaration => {
@@ -804,9 +810,15 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
                             let a_prefix_len = (a.prefix_end - a.name_start).to_u16()
                             let anid = intern_span(mut doc, buf, a.name_start, a.name_end, a_local_off, a_prefix_len)
                             let aid = doc.attrs.alloc(ArenaAttr { name: anid, value: .SourceRaw(span_of(a.value_start, a.value_end)), quote: a.quote, next: NO_IDX })
+                            if doc.attrs.len() > MAX_ARENA_ATTRS {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds arena attribute budget" }
+                            }
                             link_attr(mut doc, id, aid)
                         }
                         if is_start {
+                            if stack.len() >= 256u64 {
+                                fail PptxError.InvalidPart { uri: part.clone(), reason: "xml nesting exceeds 256 levels" }
+                            }
                             stack.push(id)
                         }
                     }
@@ -848,6 +860,9 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
             .Eof => break
         }
     }
+    if doc.nodes.len() > MAX_ARENA_NODES || doc.attrs.len() > MAX_ARENA_ATTRS {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds arena node/attribute budget" }
+    }
     if !stack.is_empty() {
         let top = stack[stack.len() - 1u64]
         fail PptxError.InvalidPart { uri: part.clone(), reason: "unclosed element ${node_local_str(doc, top)}" }
@@ -860,6 +875,9 @@ pub fn ArenaDoc.parse_part(move data: Vec<u8>, part: str) -> ArenaDoc fails { Pp
 
 /// Parse from borrowed bytes (copies into the owned source buffer).
 pub fn ArenaDoc.parse_part_bytes(data: [u8], part: str) -> ArenaDoc fails { PptxError } {
+    if data.len() > 67108864u64 {
+        fail PptxError.InvalidPart { uri: part.clone(), reason: "part exceeds 64 MiB limit" }
+    }
     let owned: Vec<u8> = Vec.with_capacity<u8>(data.len())
     owned.push_bytes(data)
     ArenaDoc.parse_part(move owned, part.clone())?

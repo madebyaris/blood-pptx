@@ -7,7 +7,7 @@ plus output size. Writes bench/results/<tag>.json and <tag>.md.
 
 Usage:
   python3 bench/run.py --tag v0.2 [--only blood,python] [--decks std_10,...]
-                       [--ops open,extract,...] [--runs 5] [--bppt PATH]
+                       [--ops open,extract,...] [--runs 5] [--bppt PATH] [--bppt-bench PATH]
 """
 import argparse
 import json
@@ -104,7 +104,7 @@ def poi_classpath():
     return classes + os.pathsep + os.pathsep.join(sorted(jars))
 
 
-def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, create_params, poi_cp):
+def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, bench_bin, create_params, poi_cp):
     params = create_params[deck_name][:]  # e.g. ["--slides", "100", ...]
     n_slides = params[params.index("--slides") + 1] if "--slides" in params else "10"
     if tool == "blood-pptx":
@@ -113,11 +113,11 @@ def build_argv(tool, op, deck_path, deck_name, out_path, png_path, bppt, create_
         if op == "extract_text":
             return [bppt, "extract-text", deck_path]
         if op == "edit_one_run":
-            return [bppt, "edit1-nosave", deck_path, "BENCHEDIT"]
+            return [bench_bin, "edit1-nosave", deck_path, "BENCHEDIT"]
         if op == "save":
-            return [bppt, "edit1", deck_path, "BENCHEDIT", "-o", out_path]
+            return [bench_bin, "edit1", deck_path, "BENCHEDIT", "-o", out_path]
         if op == "create":
-            return [bppt, "gen-create", out_path] + params
+            return [bench_bin, "gen-create", out_path] + params
         if op == "preview_1":
             return [bppt, "preview", deck_path, "--slide", "1", "--out", png_path, "--width", "1280"]
         if op == "replace_text_all":
@@ -145,6 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", default="v0.2")
     ap.add_argument("--bppt", default=os.environ.get("BPPT", "bppt"))
+    ap.add_argument("--bppt-bench", default=os.environ.get("BPPT_BENCH", "bppt-bench"))
     ap.add_argument("--only", default="")
     ap.add_argument("--decks", default="")
     ap.add_argument("--ops", default="")
@@ -160,7 +161,7 @@ def main():
 
     decks_dir = os.path.join(HERE, ".decks")
     # Ensure corpus exists.
-    subprocess.run([sys.executable, os.path.join(HERE, "gen_decks.py"), "--bppt", args.bppt,
+    subprocess.run([sys.executable, os.path.join(HERE, "gen_decks.py"), "--bppt", args.bppt_bench,
                     "--out-dir", decks_dir, "--only", ",".join(decks)], check=True)
 
     poi_cp = poi_classpath() if "apache-poi" in tools else None
@@ -177,8 +178,10 @@ def main():
             except Exception:
                 return "unavailable"
 
+        bench_version = _ver([getattr(args, "bppt_bench", args.bppt), "--version"]) if hasattr(args, "bppt_bench") else blood_version
         toolchains = {
             "blood_pptx_cli": blood_version,
+            "blood_pptx_bench_cli": bench_version,
             "python": _ver([sys.executable, "--version"]),
             "node": _ver(["node", "--version"]),
             "java": _ver(["java", "-version"]),
@@ -238,7 +241,7 @@ def main():
                 with tempfile.TemporaryDirectory() as td:
                     out_path = os.path.join(td, "out.pptx")
                     png_path = os.path.join(td, "out.png")
-                    argv = build_argv(tool, op, deck_path, deck_name, out_path, png_path, args.bppt, CREATE_PARAMS, poi_cp)
+                    argv = build_argv(tool, op, deck_path, deck_name, out_path, png_path, args.bppt, args.bppt_bench, CREATE_PARAMS, poi_cp)
                     times, rss_list, ok, err = measure(argv, runs, heavy)
                     output_bytes = 0
                     smoke_ok = True
@@ -286,7 +289,7 @@ def main():
             "python": sys.version.split()[0],
         },
         "toolchains": toolchains,
-        "bppt": args.bppt,
+        "bppt": os.path.basename(args.bppt),
         "cases": cases,
     }
     json_path = os.path.join(results_dir, f"{args.tag}.json")
@@ -298,7 +301,7 @@ def main():
         f.write(f"# blood-pptx bench results ({args.tag})\n\n")
         f.write(f"- git: `{git_sha}` · {doc['timestamp_utc']} · {doc['host']['os']} ({doc['host']['machine']})\n")
         f.write(f"- toolchains: {json.dumps(toolchains)}\n")
-        f.write(f"- bppt: `{args.bppt}`\n\n")
+        f.write(f"- bppt: `{os.path.basename(args.bppt)}`\n\n")
         f.write("Median wall time (ms) / median peak RSS (MB) per op. `N/A` = library cannot do the op; `skip` = toolchain not installed.\n")
         for deck_name in decks:
             f.write(f"\n## {deck_name}\n\n")

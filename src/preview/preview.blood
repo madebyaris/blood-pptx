@@ -26,11 +26,20 @@ priv fn make_dims(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewO
         .None => {
             if sw > 0.0 {
                 let derived = (w_px.to_f64() * sh / sw).to_i64()
+                if derived > 16384i64 {
+                    fail blood_pptx.PptxError.InvalidArgument { message: "preview dimensions exceed 16384px per side" }
+                }
                 if derived < 1i64 { 1u32 } else { derived.to_u32() }
             } else {
                 720u32
             }
         }
+    }
+    if w_px > 16384u32 || h_px > 16384u32 {
+        fail blood_pptx.PptxError.InvalidArgument { message: "preview dimensions exceed 16384px per side" }
+    }
+    if w_px.to_u64() * h_px.to_u64() > 64000000u64 {
+        fail blood_pptx.PptxError.InvalidArgument { message: "preview pixel count exceeds 64MP" }
     }
     Dims {
         ctx: LayoutCtx { sx: w_px.to_f64() / sw, sy: h_px.to_f64() / sh },
@@ -116,8 +125,8 @@ priv fn opc_get_pub(prs: blood_pptx.Presentation, uri: str) -> Option<Vec<u8>> f
 pub fn render_slide_svg(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions) -> str fails { blood_pptx.PptxError } {
     let rc = make_dims(prs, slide_index, opts.clone())?
     let bg = slide_bg(prs, slide_index, opts.clone())?
-    let reg_bytes = carlito_regular()
-    let bold_bytes = carlito_bold()
+    let reg_bytes = bundled_regular()
+    let bold_bytes = bundled_bold()
     let regular = try { text.font.Face.from_bytes(reg_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
     let bold = try { text.font.Face.from_bytes(bold_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
     let out = svg_header(rc.w_px, rc.h_px, bg.clone())
@@ -191,8 +200,8 @@ priv fn preload_slide_media(prs: blood_pptx.Presentation, slide_index: u64) -> M
 priv fn render_slide_rgba_map(prs: blood_pptx.Presentation, slide_index: u64, opts: PreviewOptions, media: Map<str, Vec<u8>>) -> image.Image fails { blood_pptx.PptxError } {
     let rc = make_dims(prs, slide_index, opts.clone())?
     let bg = slide_bg(prs, slide_index, opts.clone())?
-    let reg_bytes = carlito_regular()
-    let bold_bytes = carlito_bold()
+    let reg_bytes = bundled_regular()
+    let bold_bytes = bundled_bold()
     let regular = try { text.font.Face.from_bytes(reg_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
     let bold = try { text.font.Face.from_bytes(bold_bytes.view_of())? } catch { e => fail blood_pptx.PptxError.Font { err: e } }
     let canvas = solid_image(rc.w_px, rc.h_px, bg.clone())

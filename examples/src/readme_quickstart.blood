@@ -1,0 +1,19 @@
+namespace blood_pptx_examples.readme_quickstart
+
+fn go(out_path: str) needs { std.sys.Fs } fails { blood_pptx.PptxError } {
+    let prs = blood_pptx.Presentation.new()
+    let s = prs.add_slide(0u64)?
+    let slide = prs.slide(s)?
+    let rect = blood_pptx.Rect.from_inches(1.0, 1.0, 4.0, 1.0)
+    let id = slide.add_textbox(mut prs, rect)?
+    slide.set_shape_text(mut prs, id.to_u32(), blood_pptx.TextFrame.plain("Hello"))?
+    prs.save(out_path)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let out_path = if std.os.args().is_empty() { "deck.pptx" } else { std.os.args()[0].clone() }
+    try { go(out_path)?; 0u8 } catch { e => {
+        std.sys.Stdio.eprintln("readme_quickstart: $e")
+        1u8
+    } }
+}

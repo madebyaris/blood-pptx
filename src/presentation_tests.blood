@@ -83,3 +83,17 @@ test "unmodified decks roundtrip slide count" {
     let back2 = Presentation.from_bytes(bytes2.view_of())?
     assert back2.slide_count() == 2u64
 }
+
+test "register_file_media ABA reuses first part" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.bin", std.bytes.of_str("AAAAAAAAAAAAAAAA"))?
+        std.sys.Fs.write("b.bin", std.bytes.of_str("BBBBBBBBBBBBBBBB"))?
+        let prs = Presentation.new()
+        let u1 = prs.register_file_media("a.bin", "bin")?
+        let u2 = prs.register_file_media("b.bin", "bin")?
+        let u3 = prs.register_file_media("a.bin", "bin")?
+        assert u1 == "ppt/media/image1.bin"
+        assert u2 == "ppt/media/image2.bin"
+        assert u3 == u1
+    }
+}

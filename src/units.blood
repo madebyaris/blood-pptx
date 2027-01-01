@@ -34,6 +34,10 @@ pub struct Rect {
     pub rotation_deg: f64 = 0.0
 }
 
+pub fn Rect.from_inches(left: f64, top: f64, width: f64, height: f64) -> Rect {
+    Rect { left: Emu.from_inches(left), top: Emu.from_inches(top), width: Emu.from_inches(width), height: Emu.from_inches(height) }
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub struct RgbColor { pub r: u8, pub g: u8, pub b: u8 }
 

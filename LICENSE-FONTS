@@ -1,5 +1,9 @@
-Bundled fonts: Carlito Regular and Bold (subset to Latin and common
-punctuation with fontTools for preview rendering; see tools/gen_font_data.py).
+Bundled fonts: BloodPreviewSans Regular and Bold -- renamed derivative
+subsets of Carlito Regular and Bold (subset to Latin and common punctuation
+with fontTools for preview rendering; see tools/gen_font_data.py). The
+rename is required by the OFL: "Carlito" is a Reserved Font Name and may
+not be used for modified versions of the font. The original copyright
+notice is retained below.
 Original fonts: https://github.com/google/fonts/tree/main/ofl/carlito
 
 Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito), with Reserved Font Name "Carlito"

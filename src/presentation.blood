@@ -168,6 +168,27 @@ pub fn Presentation.from_bytes(bytes: [u8]) -> Presentation fails { PptxError } 
 }
 
 pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<str, ZipEntryMeta>) -> Presentation fails { PptxError } {
+    let seen_names: Map<str, bool> = Map.new<str, bool>()
+    for e in zip.Archive.entries(arch) {
+        if !zip_entry_name_ok(e.path.clone()) {
+            fail PptxError.InvalidPart { uri: e.path.clone(), reason: "unsafe zip entry name" }
+        }
+        let k: str = std.text.ascii_lower_str(e.path.clone())
+        if seen_names.lookup(k.clone()).is_some() {
+            fail PptxError.InvalidPart { uri: e.path.clone(), reason: "duplicate zip entry name" }
+        }
+        seen_names.insert(k.clone(), true)
+    }
+    for (spath, _) in stream_media.entries() {
+        if !zip_entry_name_ok(spath.clone()) {
+            fail PptxError.InvalidPart { uri: spath.clone(), reason: "unsafe zip entry name" }
+        }
+        let k2: str = std.text.ascii_lower_str(spath.clone())
+        if seen_names.lookup(k2.clone()).is_some() {
+            fail PptxError.InvalidPart { uri: spath.clone(), reason: "duplicate zip entry name" }
+        }
+        seen_names.insert(k2.clone(), true)
+    }
     let root_rels = opc_load_rels(arch, "")?
     let pres_uri: str = "ppt/presentation.xml"
     match rel_find_by_type(root_rels.view_of(), REL_OFFICE_DOCUMENT) {
@@ -177,7 +198,7 @@ pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<
     if !opc_has(arch, pres_uri.clone()) {
         fail PptxError.MissingPart { uri: pres_uri.clone() }
     }
-    let pres_bytes = opc_get(arch, pres_uri.clone())? ?? Vec.new<u8>()
+    let pres_bytes = opc_get_xml(arch, pres_uri.clone())? ?? Vec.new<u8>()
     let pres_doc = ArenaDoc.parse_part(pres_bytes, pres_uri.clone())?
     let slide_w = SLIDE_W_16_9
     let slide_h = SLIDE_H_16_9
@@ -215,7 +236,7 @@ pub fn prs_assemble(move arch: zip.Archive, stream_path: str, stream_media: Map<
         .None => {}
     }
     let core = CoreProperties {}
-    match opc_get(arch, "docProps/core.xml")? {
+    match opc_get_xml(arch, "docProps/core.xml")? {
         .Some(cb) => {
             core = try { CoreProperties.parse(cb.view_of())? } catch { _ => CoreProperties {} }
         }
@@ -682,7 +703,7 @@ priv fn Presentation.compute_slide_layouts(prs: Presentation) -> Vec<SlideLayout
                 let name: str = ""
                 let typ: str = ""
                 let placeholders: Vec<PlaceholderInfo> = Vec.new<PlaceholderInfo>()
-                let data = try { opc_get(prs.archive, l_uri.clone())? } catch { _ => .None }
+                let data = try { opc_get_xml(prs.archive, l_uri.clone())? } catch { _ => .None }
                 match data {
                     .Some(bytes) => {
                         let doc: Option<XmlDoc> = try { .Some(XmlDoc.parse_part(bytes.view_of(), l_uri.clone())?) } catch { _ => .None }
@@ -776,7 +797,7 @@ pub fn Presentation.slide_masters(prs: Presentation) -> Vec<SlideMaster> {
     while mi < masters.len() {
         let uri = masters[mi].clone()
         let name: str = ""
-        let data = try { opc_get(prs.archive, uri.clone())? } catch { _ => .None }
+        let data = try { opc_get_xml(prs.archive, uri.clone())? } catch { _ => .None }
         match data {
             .Some(bytes) => {
                 let doc: Option<XmlDoc> = try { .Some(XmlDoc.parse_part(bytes.view_of(), uri.clone())?) } catch { _ => .None }

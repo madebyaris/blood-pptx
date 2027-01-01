@@ -1,11 +1,11 @@
 /// Pure-Blood PowerPoint (.pptx / PresentationML) library: create, read, edit,
-/// lossless round-trip, and SVG/PNG preview. Zero host capabilities: file access is
-/// supplied by the caller via `needs { std.sys.Fs }` on `open`/`save`.
+/// lossless round-trip, and SVG/PNG preview. The only host capability is `.Fs`
+/// (used by `open`/`save`); consumers grant it via `Dep { caps: [.Fs] }`.
 Package {
     name: "blood_pptx"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
-    caps: []
+    caps: [.Fs]
     test_caps: [.Fs, .Stdio]
     deps: [
         Dep { name: "zip", source: .Blood }
